@@ -126,17 +126,18 @@ MAX_UPLOAD_RETRIES = 3
 MAX_FLOODWAIT_SECONDS = 300
 MIN_VALID_VIDEO_BYTES = 1024
 
-# Turbo speed settings
+# Turbo speed settings (v5)
 ARIA2_CONNECTIONS = 16
 PYTHON_RANGE_WORKERS = 8
-HLS_SEGMENT_WORKERS = 12
-MTPROTO_UPLOAD_WORKERS = 6
+HLS_SEGMENT_WORKERS = 24
+MTPROTO_UPLOAD_WORKERS = 8
 MTPROTO_PART_SIZE = 512 * 1024  # 512 KB (Telegram max part size)
 
-# Throttle watchdog: if >40 MB file stays below 450 KB/s for 35s, switch to fast HLS stream
-THROTTLE_FILE_MIN_BYTES = 40 * 1024 * 1024
-THROTTLE_CHECK_AFTER_SEC = 35.0
-THROTTLE_MIN_SPEED_BPS = 450 * 1024
+# Fast throttle watchdog: if >25 MB file stays below 1.0 MB/s after 12s, auto-switch to 24x Parallel HLS!
+THROTTLE_FILE_MIN_BYTES = 25 * 1024 * 1024
+THROTTLE_WARMUP_SEC = 6.0
+THROTTLE_CHECK_AFTER_SEC = 6.0
+THROTTLE_MIN_SPEED_BPS = 1024 * 1024  # 1.0 MB/s
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".3gp"}
 NON_MEDIA_CONTENT_TYPES = ("text/html", "application/json", "application/xml")
@@ -477,6 +478,8 @@ class ResolvedMedia:
     cookies: dict[str, str] = field(default_factory=dict)
     is_hls: bool = False
     hls_fallback_url: Optional[str] = None
+    hls_quality_label: Optional[str] = None
+    quality_label: str = "Original"
     supports_range: bool = False
     source: str = "unknown"
 
@@ -722,10 +725,15 @@ class NativeTeraBoxResolver:
         sign: Any,
         timestamp: Any,
         fs_id: Any,
-    ) -> Optional[str]:
+    ) -> tuple[Optional[str], Optional[str]]:
         if not (share_id and uk and fs_id):
-            return None
-        for stream_type in ("M3U8_AUTO_1080", "M3U8_AUTO_720", "M3U8_AUTO_480", "M3U8_AUTO_360"):
+            return None, None
+        for stream_type, label in (
+            ("M3U8_AUTO_1080", "1080p Turbo Stream"),
+            ("M3U8_AUTO_720", "720p Turbo Stream"),
+            ("M3U8_AUTO_480", "480p Turbo Stream"),
+            ("M3U8_AUTO_360", "360p Turbo Stream"),
+        ):
             params = {
                 "uk": str(uk),
                 "shareid": str(share_id),
@@ -744,14 +752,14 @@ class NativeTeraBoxResolver:
             }
             stream_url = f"{base}/share/streaming?{urlencode(params)}"
             try:
-                resp = session.get(stream_url, timeout=15)
+                resp = session.get(stream_url, timeout=12)
                 text = resp.text or ""
                 if resp.status_code == 200 and "#EXTM3U" in text:
-                    self.logger.info("Native HLS fallback verified (%s).", stream_type)
-                    return stream_url
+                    self.logger.info("Native HLS stream verified (%s).", stream_type)
+                    return stream_url, label
             except Exception:
                 continue
-        return None
+        return None, None
 
     def resolve(self, share_url: str) -> ResolvedMedia:
         code_with_1, surl_no_1 = split_share_codes(share_url)
@@ -893,10 +901,10 @@ class NativeTeraBoxResolver:
                     "Referer": f"{base}/",
                 }
 
-                # Pre-check fast HLS fallback URL for large videos (in case direct dlink is throttled)
-                hls_fallback = None
+                # Pre-check fast HLS fallback URL for videos >= 25 MB
+                hls_fallback, hls_label = (None, None)
                 if expected_size and expected_size >= THROTTLE_FILE_MIN_BYTES:
-                    hls_fallback = self._try_hls_streaming(
+                    hls_fallback, hls_label = self._try_hls_streaming(
                         session, base, js_token, share_id, uk, sign, timestamp, fs_id
                     )
 
@@ -915,6 +923,8 @@ class NativeTeraBoxResolver:
                             cookies=cookie_dict,
                             is_hls=False,
                             hls_fallback_url=hls_fallback,
+                            hls_quality_label=hls_label,
+                            quality_label="Original Direct",
                             supports_range=supports_range,
                             source=f"native_dlink:{host}",
                         )
@@ -936,22 +946,26 @@ class NativeTeraBoxResolver:
                             cookies=cookie_dict,
                             is_hls=False,
                             hls_fallback_url=hls_fallback,
+                            hls_quality_label=hls_label,
+                            quality_label="Original Direct",
                             supports_range=supports_range,
                             source=f"native_share_download:{host}",
                         )
 
                 # Candidate 3: HLS /share/streaming directly
-                hls_url = hls_fallback or self._try_hls_streaming(
-                    session, base, js_token, share_id, uk, sign, timestamp, fs_id
-                )
-                if hls_url:
+                if not hls_fallback:
+                    hls_fallback, hls_label = self._try_hls_streaming(
+                        session, base, js_token, share_id, uk, sign, timestamp, fs_id
+                    )
+                if hls_fallback:
                     return ResolvedMedia(
-                        download_url=hls_url,
+                        download_url=hls_fallback,
                         filename=sanitize_filename(Path(filename).stem + ".mp4"),
                         expected_size=None,
                         extra_headers=dl_headers,
                         cookies=cookie_dict,
                         is_hls=True,
+                        quality_label=hls_label or "Turbo Stream",
                         source=f"native_hls:{host}",
                     )
 
@@ -1455,8 +1469,8 @@ def _download_with_aria2c(
     )
 
     start_ts = time.monotonic()
+    last_log_ts = 0.0
     last_cb_ts = 0.0
-    last_bytes = 0
     total_bytes = media.expected_size or 0
     slow_since: Optional[float] = None
     throttled = False
@@ -1475,7 +1489,6 @@ def _download_with_aria2c(
             tot_b = _parse_size_token(m.group(2)) or total_bytes
             pct = int(m.group(3))
             dl_bps = _parse_size_token(m.group(4))
-            last_bytes = done_b
             if tot_b > 0:
                 total_bytes = tot_b
 
@@ -1491,23 +1504,25 @@ def _download_with_aria2c(
             now = time.monotonic()
             elapsed = now - start_ts
 
-            logger.info(
-                "Turbo aria2c: %d%% (%.1f / %.1f MB) @ %.2f MB/s",
-                pct,
-                done_b / (1024 * 1024),
-                total_bytes / (1024 * 1024) if total_bytes else 0.0,
-                speed_mbps,
-            )
+            if now - last_log_ts >= 4.0:
+                logger.info(
+                    "Turbo aria2c: %d%% (%.1f / %.1f MB) @ %.2f MB/s",
+                    pct,
+                    done_b / (1024 * 1024),
+                    total_bytes / (1024 * 1024) if total_bytes else 0.0,
+                    speed_mbps,
+                )
+                last_log_ts = now
 
-            if progress_cb and (now - last_cb_ts >= 6.0):
+            if progress_cb and (now - last_cb_ts >= 4.5):
                 progress_cb(done_b, total_bytes, pct, speed_mbps)
                 last_cb_ts = now
 
-            # Smart throttle watchdog: if large video + HLS available + sustained slow speed -> switch!
+            # Fast throttle watchdog: switches in ~12s if direct dlink is below 1.0 MB/s!
             if (
                 media.hls_fallback_url
                 and total_bytes >= THROTTLE_FILE_MIN_BYTES
-                and elapsed >= 15.0
+                and elapsed >= THROTTLE_WARMUP_SEC
                 and pct < 50
             ):
                 avg_bps = done_b / max(elapsed, 1.0)
@@ -1516,7 +1531,7 @@ def _download_with_aria2c(
                         slow_since = now
                     elif now - slow_since >= THROTTLE_CHECK_AFTER_SEC:
                         logger.warning(
-                            "Direct dlink is heavily throttled (%.2f MB/s after %.0fs). Switching to fast Parallel HLS stream!",
+                            "Direct dlink throttled (%.2f MB/s after %.0fs). Auto-switching to 24-thread Parallel HLS!",
                             speed_mbps,
                             elapsed,
                         )
@@ -1741,15 +1756,28 @@ def _download_hls_parallel_to_mp4(
     start_ts = time.monotonic()
     last_log_ts = 0.0
     last_cb_ts = 0.0
+    tls_local = threading.local()
+
+    def _get_pooled_session() -> requests.Session:
+        sess = getattr(tls_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.cookies.update(media.cookies)
+            tls_local.session = sess
+        return sess
 
     def _dl_seg(idx: int, seg_url: str) -> Path:
         nonlocal done_segs, bytes_total_dl, last_log_ts, last_cb_ts
         out_seg = seg_dir / f"seg_{idx:06d}.ts"
-        s = requests.Session()
-        s.cookies.update(media.cookies)
-        for attempt in range(4):
+        for attempt in range(5):
+            sess = _get_pooled_session()
             try:
-                resp = _open_safe_stream(seg_url, headers=media.extra_headers, session=s, timeout=(15, 30))
+                # Tight (8, 12)s timeout on first tries kills slow CDN tail stalls immediately
+                t_out = (8, 12) if attempt < 2 else (12, 25)
+                resp = _open_safe_stream(seg_url, headers=media.extra_headers, session=sess, timeout=t_out)
                 with resp:
                     if resp.status_code >= 400:
                         raise DownloadError("SEG_HTTP", f"HTTP {resp.status_code}", retriable=True)
@@ -1765,9 +1793,10 @@ def _download_hls_parallel_to_mp4(
                     speed_mbps = (bytes_total_dl / (1024 * 1024)) / elapsed
                     pct = int((done_segs * 100) / total_segs)
                     est_total = int((bytes_total_dl / max(done_segs, 1)) * total_segs)
-                    if now - last_log_ts >= 5.0 or done_segs == total_segs:
+                    if now - last_log_ts >= 4.0 or done_segs == total_segs:
                         logger.info(
-                            "Parallel HLS: %d%% (%d/%d segs, %.1f MB) @ %.2f MB/s",
+                            "Parallel HLS (%dx): %d%% (%d/%d segs, %.1f MB) @ %.2f MB/s",
+                            HLS_SEGMENT_WORKERS,
                             pct,
                             done_segs,
                             total_segs,
@@ -1775,16 +1804,18 @@ def _download_hls_parallel_to_mp4(
                             speed_mbps,
                         )
                         last_log_ts = now
-                    if progress_cb and (now - last_cb_ts >= 6.0 or done_segs == total_segs):
+                    if progress_cb and (now - last_cb_ts >= 4.5 or done_segs == total_segs):
                         progress_cb(bytes_total_dl, est_total, pct, speed_mbps)
                         last_cb_ts = now
                 return out_seg
             except FileTooLargeError:
                 raise
             except Exception:
-                if attempt == 3:
+                # Reset stale socket on timeout/error so next retry gets a fresh fast CDN edge
+                tls_local.session = None
+                if attempt == 4:
                     raise DownloadError("HLS_SEG_FAILED", f"Failed to download segment {idx}.", retriable=True)
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(0.5 * (attempt + 1))
         raise DownloadError("HLS_SEG_FAILED", "Segment retries exhausted.", retriable=True)
 
     try:
@@ -1955,10 +1986,21 @@ def download_and_verify_video(
     workdir: Path,
     max_upload_bytes: int,
     progress_cb: Optional[Callable[[int, int, Optional[int], float], None]] = None,
+    stage_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
     logger: Optional[logging.Logger] = None,
 ) -> DownloadedVideo:
     log = logger or logging.getLogger(__name__)
     media = resolver.resolve(share_url)
+    if stage_cb:
+        stage_cb(
+            "resolved",
+            {
+                "filename": media.filename,
+                "file_size": media.expected_size or 0,
+                "quality": media.quality_label,
+                "mode": "hls" if media.is_hls else "direct",
+            },
+        )
     last_error: Optional[Exception] = None
 
     for attempt in range(1, MAX_DOWNLOAD_RETRIES + 1):
@@ -1990,8 +2032,9 @@ def download_and_verify_video(
                         )
                         used_turbo = True
                     except ThrottledDownloadError:
-                        # Auto-switch immediately to high-speed Parallel HLS!
+                        # Auto-switch immediately to high-speed 24x Parallel HLS!
                         assert media.hls_fallback_url
+                        hls_q = media.hls_quality_label or "Turbo Stream"
                         media = ResolvedMedia(
                             download_url=media.hls_fallback_url,
                             filename=sanitize_filename(Path(media.filename).stem + ".mp4"),
@@ -1999,8 +2042,14 @@ def download_and_verify_video(
                             extra_headers=media.extra_headers,
                             cookies=media.cookies,
                             is_hls=True,
+                            quality_label=hls_q,
                             source="auto_hls_fallback",
                         )
+                        if stage_cb:
+                            stage_cb(
+                                "turbo_switch",
+                                {"filename": media.filename, "quality": hls_q},
+                            )
                         dest_path = workdir / media.filename
                         actual_size, sha256_hex = _download_hls_parallel_to_mp4(
                             media, dest_path, max_upload_bytes, progress_cb, log
@@ -2514,18 +2563,30 @@ def run_job() -> int:
             logger=logger,
         )
 
-        callback.send_event("downloading", {"percent": 0})
+        job_start_ts = time.monotonic()
+
+        def _eta_seconds(done: int, total: int, speed_mbps: float) -> Optional[int]:
+            if total > done and speed_mbps > 0.05:
+                return max(1, int((total - done) / (speed_mbps * 1024 * 1024)))
+            return None
+
         video = download_and_verify_video(
             share_url=share_url,
             resolver=resolver,
             workdir=workdir,
             max_upload_bytes=max_upload_bytes,
+            stage_cb=lambda ev, data: callback.send_event(ev, data),
             progress_cb=lambda done, total, pct, speed: callback.send_event(
                 "downloading",
                 {
                     "bytes_done": done,
                     "bytes_total": total,
                     "speed_mbps": round(speed, 2),
+                    **(
+                        {"eta_sec": _eta_seconds(done, total, speed)}
+                        if _eta_seconds(done, total, speed) is not None
+                        else {}
+                    ),
                     **({"percent": pct} if pct is not None else {}),
                 },
             ),
@@ -2568,6 +2629,11 @@ def run_job() -> int:
                         "bytes_total": total,
                         "percent": pct,
                         "speed_mbps": round(speed, 2),
+                        **(
+                            {"eta_sec": _eta_seconds(sent, total, speed)}
+                            if _eta_seconds(sent, total, speed) is not None
+                            else {}
+                        ),
                     },
                 ),
             )
@@ -2584,6 +2650,7 @@ def run_job() -> int:
                 "width": video.width,
                 "height": video.height,
                 "sha256": video.sha256,
+                "elapsed_sec": int(time.monotonic() - job_start_ts),
             },
         )
 
