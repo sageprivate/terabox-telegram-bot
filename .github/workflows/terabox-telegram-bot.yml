@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: "scripts/requirements.txt"
+          cache-dependency-path: "scripts/requirements*.txt"
 
       - name: Ensure FFmpeg and FFprobe are installed
         run: |
@@ -45,7 +45,13 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r scripts/requirements.txt
+          if [ -f "scripts/requirements.txt" ]; then
+            pip install -r scripts/requirements.txt
+          elif [ -f "scripts/requirements-terabox-bot.txt" ]; then
+            pip install -r scripts/requirements-terabox-bot.txt
+          else
+            pip install telethon==1.36.0 cryptg==0.4.0 requests==2.32.3
+          fi
 
       - name: Run TeraBox download and MTProto backup job
         env:
@@ -58,6 +64,7 @@ jobs:
           TELEGRAM_BACKUP_CHANNEL_ID: ${{ secrets.TELEGRAM_BACKUP_CHANNEL_ID }}
           WORKER_CALLBACK_URL: ${{ secrets.WORKER_CALLBACK_URL }}
           JOB_CALLBACK_SECRET: ${{ secrets.JOB_CALLBACK_SECRET }}
+          TERABOX_NDUS_COOKIE: ${{ secrets.TERABOX_NDUS_COOKIE }}
           TERABOX_RESOLVER_URL: ${{ secrets.TERABOX_RESOLVER_URL }}
           TELEGRAM_USER_SESSION_STRING: ${{ secrets.TELEGRAM_USER_SESSION_STRING }}
           ALLOW_USER_SESSION_FALLBACK: ${{ vars.ALLOW_USER_SESSION_FALLBACK || 'false' }}
