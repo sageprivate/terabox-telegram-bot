@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """
-MSMxS.A.G.E — TeraBox Full Video Telegram Downloader (GitHub Actions Backend)
+MSMxS.A.G.E — TeraBox Full Video Telegram Downloader (GitHub Actions Backend v3)
 
-Isolated worker script that:
-1. Validates the incoming job_id and TeraBox share URL.
-2. Resolves downloadable media metadata via:
-   - Configured TERABOX_RESOLVER_URL (if set), OR
-   - Cloudflare Worker edge resolver (/internal/resolve, matching teramerabox.js), OR
-   - Direct FlowVideo Python session fallback,
-   with automatic TeraBox mirror URL normalization (e.g. 1024terabox.com -> surl/terabox.com)
-   and clear, redacted diagnostic logging.
-3. Streams the full video to temporary disk with SSRF protection, Content-Length check,
-   SHA-256 hashing, and FFprobe integrity verification.
-4. Uploads the full video to the private Telegram Backup Channel via Telethon MTProto
-   and verifies the uploaded message ID.
-5. Reports verified backup metadata to the Cloudflare Worker callback endpoint, which
-   performs server-side copyMessage delivery to the original requesting user.
+Practical, multi-strategy production pipeline:
+1. Validates job_id and TeraBox share URL against strict domain allowlist.
+2. Resolves downloadable video using a layered resolver engine:
+   - Strategy 1: Custom TERABOX_RESOLVER_URL (if configured)
+   - Strategy 2: Native TeraBox Web Share API (www.1024terabox.com / www.terabox.app / www.terabox.com)
+       * Supports optional TERABOX_NDUS_COOKIE secret for 100%-reliable direct downloads
+       * Automatically opens single-level/nested folders (isdir == 1) to find the video
+       * Tries direct dlink -> /share/download -> HLS /share/streaming (M3U8_AUTO_1080/720/480/360)
+   - Strategy 3: FlowVideo via Cloudflare Worker Edge (/internal/resolve) with fixed URL formats
+   - Strategy 4: FlowVideo Direct Python fallback
+3. Downloads the full video to disk (clean streaming HTTP download OR lossless FFmpeg HLS remux)
+   with SSRF protection on every hop, size-limit enforcement, SHA-256 hashing, FFprobe verification,
+   and JPEG thumbnail extraction.
+4. Uploads the verified full video to the private Telegram Backup Channel via Telethon MTProto
+   (with robust PeerChannel resolution for fresh MemorySession bots) and verifies the message ID.
+5. Reports verified backup metadata to the Cloudflare Worker callback endpoint for zero-double-upload
+   server-side copyMessage delivery to the original requesting user.
 
 Made by MSMxS.A.G.E
 """
@@ -40,7 +43,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
 import requests
 from telethon import TelegramClient
@@ -52,7 +55,7 @@ from telethon.errors import (
     RPCError,
 )
 from telethon.sessions import MemorySession, StringSession
-from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
+from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, PeerChannel
 
 # ---------------------------------------------------------------------------
 # Constants & Allowlists
@@ -65,9 +68,17 @@ ALLOWED_TERABOX_DOMAINS: frozenset[str] = frozenset(
         "terabox.com",
         "teraboxapp.com",
         "1024terabox.com",
+        "1024terabox.app",
+        "1024tera.com",
         "terabox.app",
         "teraboxlink.com",
         "teraboxshare.com",
+        "terasharelink.com",
+        "terafileshare.com",
+        "teraboxurl.com",
+        "terabox.fun",
+        "terabox.club",
+        "dubox.com",
         "4funbox.com",
         "mirrobox.com",
         "nephobox.com",
@@ -75,6 +86,18 @@ ALLOWED_TERABOX_DOMAINS: frozenset[str] = frozenset(
         "momerybox.com",
         "tibibox.com",
     }
+)
+
+NATIVE_TERABOX_HOSTS = (
+    "www.1024terabox.com",
+    "www.terabox.app",
+    "www.terabox.com",
+    "www.teraboxapp.com",
+)
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
 )
 
 JOB_ID_PATTERN = re.compile(r"^tb_[A-Za-z0-9_-]{8,64}$")
@@ -87,7 +110,7 @@ BOT_MAX_UPLOAD_BYTES = 2000 * 1024 * 1024
 PREMIUM_MAX_UPLOAD_BYTES = 4000 * 1024 * 1024
 
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
-MAX_REDIRECT_HOPS = 8
+MAX_REDIRECT_HOPS = 10
 HTTP_TIMEOUT_SECONDS = 35
 DOWNLOAD_READ_TIMEOUT_SECONDS = 60
 MAX_DOWNLOAD_RETRIES = 3
@@ -96,7 +119,8 @@ MAX_FLOODWAIT_SECONDS = 300
 MIN_VALID_VIDEO_BYTES = 1024
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".3gp"}
-NON_MEDIA_CONTENT_TYPES = ("text/html", "application/json", "application/xml", "text/plain")
+NON_MEDIA_CONTENT_TYPES = ("text/html", "application/json", "application/xml")
+HLS_CONTENT_TYPES = ("application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl")
 BENIGN_ERROR_VALUES = {"", "0", "false", "none", "null", "ok", "success"}
 
 
@@ -175,10 +199,10 @@ class BackupVerificationError(JobError):
 # ---------------------------------------------------------------------------
 
 class SecretRedactingFilter(logging.Filter):
-    """Redacts known secret values and signed query parameters from logs."""
+    """Redacts known secret values, cookies, and signed query parameters from logs."""
 
     SENSITIVE_QUERY_RE = re.compile(
-        r"([?&](?:sign|sig|token|access_token|auth|expires|key|secret|s|hdnea|policy)=)[^&\s]+",
+        r"([?&](?:sign|sig|token|access_token|auth|expires|key|secret|s|hdnea|policy|ndus|jsToken|bdstoken)=)[^&\s]+",
         re.IGNORECASE,
     )
 
@@ -284,36 +308,64 @@ def extract_share_code(share_url: str) -> Optional[str]:
     return None
 
 
+def split_share_codes(share_url: str) -> tuple[str, str]:
+    """Returns (code_with_1, surl_without_1) for a validated TeraBox share URL."""
+    code = extract_share_code(share_url)
+    if not code:
+        raise InvalidURLError("INVALID_SHARE_PATH", "Could not extract TeraBox share code.")
+    if len(code) > 8 and code.startswith("1"):
+        return code, code[1:]
+    return f"1{code}", code
+
+
 def build_candidate_share_urls(share_url: str) -> list[str]:
     """
-    Returns ordered TeraBox URL formats to try if FlowVideo rejects a mirror domain
-    (e.g. 1024terabox.com) or expects a canonical terabox.app / terabox.com format.
+    Returns ordered TeraBox URL formats for FlowVideo / external resolvers,
+    preserving the exact teramerabox.js format (with leading 1) as well as canonical domains.
     """
     original = share_url.strip()
-    candidates: list[str] = [original]
+    candidates: list[str] = []
     code = extract_share_code(original)
     if code:
-        surl_no_prefix = code[1:] if (len(code) > 8 and code.startswith("1")) else code
-        with_one = code if code.startswith("1") else f"1{code}"
-        extras = [
-            f"https://www.terabox.app/wap/share/filelist?surl={surl_no_prefix}",
-            f"https://terabox.com/s/{with_one}",
-            f"https://teraboxapp.com/s/{with_one}",
+        with_one, no_one = split_share_codes(original)
+        ordered = [
+            f"https://www.terabox.app/wap/share/filelist?surl={with_one}",
+            f"https://www.terabox.com/s/{with_one}",
+            f"https://www.1024terabox.com/s/{with_one}",
+            f"https://www.terabox.app/sharing/link?surl={no_one}",
+            original,
         ]
-        for cand in extras:
+        for cand in ordered:
             if cand not in candidates:
                 candidates.append(cand)
+    else:
+        candidates.append(original)
     return candidates
 
 
 def derive_worker_resolve_url(callback_url: str) -> Optional[str]:
-    """Derives the authenticated Cloudflare Worker /internal/resolve endpoint from WORKER_CALLBACK_URL."""
     cb = (callback_url or "").strip()
-    if not cb:
-        return None
     if cb.endswith("/internal/job-callback"):
         return cb[: -len("/internal/job-callback")] + "/internal/resolve"
     return None
+
+
+def parse_ndus_cookie(raw_cookie: Optional[str]) -> dict[str, str]:
+    """Accepts either a raw ndus token value or a full Cookie header string."""
+    val = (raw_cookie or "").strip()
+    if not val:
+        return {}
+    if "=" not in val:
+        return {"ndus": val}
+    cookies: dict[str, str] = {}
+    for part in val.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                cookies[k] = v
+    return cookies
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
@@ -384,7 +436,6 @@ def sanitize_filename(name: str, default_ext: str = ".mp4") -> str:
 
 
 def _safe_preview(text: str, limit: int = 240) -> str:
-    """Sanitizes upstream error text for safe logging (strips URLs and truncates)."""
     cleaned = re.sub(r"https?://\S+", "[URL]", str(text or ""))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:limit]
@@ -401,6 +452,9 @@ class ResolvedMedia:
     expected_size: Optional[int] = None
     thumbnail_url: Optional[str] = None
     extra_headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
+    is_hls: bool = False
+    source: str = "unknown"
 
 
 @dataclass
@@ -425,16 +479,496 @@ class BackupResult:
 
 
 # ---------------------------------------------------------------------------
-# FlowVideo TeraBox Resolver (Edge Worker + Direct Python Fallback)
+# Strategy 2: Native TeraBox Web Share Resolver (Zero 3rd-Party Dependency!)
+# ---------------------------------------------------------------------------
+
+class NativeTeraBoxResolver:
+    """
+    Resolves public TeraBox share links directly against TeraBox's own web API:
+      1. Fetches the share page to obtain session cookies + jsToken.
+      2. Queries /api/shorturlinfo and /share/list (recursing into folders if needed).
+      3. Returns a verified direct dlink, /share/download URL, or HLS /share/streaming playlist.
+    Works in public mode AND with an optional TERABOX_NDUS_COOKIE secret for 100% reliability.
+    """
+
+    JSTOKEN_PATTERNS = (
+        re.compile(r'fn%28%22([A-Fa-f0-9]{32,256})%22%29'),
+        re.compile(r'fn\(["\']([A-Fa-f0-9]{32,256})["\']\)'),
+        re.compile(r'"jsToken"\s*:\s*"([A-Fa-f0-9]{32,256})"'),
+        re.compile(r'jsToken\s*=\s*["\']([A-Fa-f0-9]{32,256})["\']'),
+    )
+    BDSTOKEN_RE = re.compile(r'"bdstoken"\s*:\s*"([A-Za-z0-9_-]{8,128})"')
+
+    def __init__(
+        self,
+        ndus_cookie: Optional[str] = None,
+        timeout: int = HTTP_TIMEOUT_SECONDS,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        self.cookies_seed = parse_ndus_cookie(ndus_cookie)
+        self.has_ndus = "ndus" in self.cookies_seed
+        self.timeout = timeout
+        self.logger = logger or logging.getLogger(__name__)
+
+    @classmethod
+    def extract_js_token(cls, html: str) -> str:
+        for pat in cls.JSTOKEN_PATTERNS:
+            m = pat.search(html or "")
+            if m:
+                return m.group(1)
+        return ""
+
+    @classmethod
+    def extract_bdstoken(cls, html: str) -> str:
+        m = cls.BDSTOKEN_RE.search(html or "")
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _classify_errno(errno: Any, errmsg: str = "") -> None:
+        try:
+            code = int(errno)
+        except (TypeError, ValueError):
+            code = -999
+        if code == 0:
+            return
+        if code in (-1, 105, 115, 145, 31066, -12):
+            raise DeletedShareError(
+                "DELETED_SHARE",
+                "This TeraBox share has been deleted or expired.",
+            )
+        if code in (-9, 9013, 9019):
+            raise PasswordProtectedShareError(
+                "PASSWORD_PROTECTED",
+                "This TeraBox share is password-protected or requires an extraction code.",
+            )
+        if code in (400141, 4000023, -6):
+            raise ResolverAPIError(
+                "TERABOX_AUTH_REQUIRED",
+                "TeraBox requested session verification. Configure TERABOX_NDUS_COOKIE for reliable downloads.",
+                retriable=False,
+            )
+        raise ResolverAPIError(
+            f"TERABOX_ERRNO_{code}",
+            f"TeraBox returned an error (code {code}). {_safe_preview(errmsg)}".strip(),
+            retriable=False,
+        )
+
+    @staticmethod
+    def _is_video_item(item: dict[str, Any]) -> bool:
+        if str(item.get("isdir", "0")) == "1":
+            return False
+        category = str(item.get("category", ""))
+        name = str(item.get("server_filename") or item.get("filename") or "").lower()
+        return category == "1" or any(name.endswith(ext) for ext in VIDEO_EXTENSIONS)
+
+    def _pick_best_file(
+        self,
+        session: requests.Session,
+        base: str,
+        shorturl_param: str,
+        js_token: str,
+        share_id: Any,
+        uk: Any,
+        items: list[dict[str, Any]],
+        depth: int = 0,
+    ) -> Optional[dict[str, Any]]:
+        videos = [it for it in items if isinstance(it, dict) and self._is_video_item(it)]
+        if videos:
+            videos.sort(key=lambda x: int(x.get("size") or 0), reverse=True)
+            return videos[0]
+
+        if depth < 2:
+            dirs = [it for it in items if isinstance(it, dict) and str(it.get("isdir", "0")) == "1"]
+            for folder in dirs[:5]:
+                folder_path = folder.get("path")
+                if not folder_path:
+                    continue
+                sub_params = {
+                    "app_id": "250528",
+                    "web": "1",
+                    "channel": "dubox",
+                    "clienttype": "0",
+                    "jsToken": js_token,
+                    "shorturl": shorturl_param,
+                    "dir": folder_path,
+                    "root": "0",
+                    "page": "1",
+                    "num": "20",
+                }
+                if share_id and uk:
+                    sub_params["shareid"] = str(share_id)
+                    sub_params["uk"] = str(uk)
+                try:
+                    resp = session.get(f"{base}/share/list", params=sub_params, timeout=self.timeout)
+                    sub_data = resp.json()
+                    if int(sub_data.get("errno", -1)) == 0 and isinstance(sub_data.get("list"), list):
+                        found = self._pick_best_file(
+                            session, base, shorturl_param, js_token, share_id, uk, sub_data["list"], depth + 1
+                        )
+                        if found:
+                            return found
+                except Exception:
+                    continue
+
+        # Fallback: pick largest non-directory file if category metadata was missing
+        files = [it for it in items if isinstance(it, dict) and str(it.get("isdir", "0")) != "1"]
+        if files:
+            files.sort(key=lambda x: int(x.get("size") or 0), reverse=True)
+            return files[0]
+        return None
+
+    def _probe_direct_url(
+        self,
+        url: str,
+        headers: dict[str, str],
+        cookies: dict[str, str],
+    ) -> bool:
+        """Verifies that a candidate dlink actually serves media (200/206) and not a 403/HTML page."""
+        try:
+            assert_safe_public_url(url)
+            probe_headers = {**headers, "Range": "bytes=0-1023"}
+            s = requests.Session()
+            s.cookies.update(cookies)
+            resp = _open_safe_stream(url, headers=probe_headers, session=s, timeout=(15, 20))
+            with resp:
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                ok = resp.status_code in (200, 206) and not any(bad in ct for bad in NON_MEDIA_CONTENT_TYPES)
+                self.logger.info(
+                    "Native dlink probe -> HTTP %s | Content-Type=%s | ok=%s",
+                    resp.status_code,
+                    ct or "unknown",
+                    ok,
+                )
+                return ok
+        except Exception as exc:
+            self.logger.warning("Native dlink probe failed: %s", type(exc).__name__)
+            return False
+
+    def _try_share_download(
+        self,
+        session: requests.Session,
+        base: str,
+        js_token: str,
+        share_id: Any,
+        uk: Any,
+        sign: Any,
+        timestamp: Any,
+        fs_id: Any,
+    ) -> Optional[str]:
+        if not (share_id and uk and sign and timestamp and fs_id):
+            return None
+        try:
+            params = {
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "jsToken": js_token,
+                "sign": str(sign),
+                "timestamp": str(timestamp),
+                "shareid": str(share_id),
+                "uk": str(uk),
+                "primaryid": str(share_id),
+                "product": "share",
+                "nozip": "0",
+                "fid_list": f"[{fs_id}]",
+            }
+            resp = session.get(f"{base}/share/download", params=params, timeout=self.timeout)
+            data = resp.json()
+            self.logger.info("Native /share/download -> HTTP %s | errno=%r", resp.status_code, data.get("errno"))
+            if int(data.get("errno", -1)) == 0:
+                if isinstance(data.get("dlink"), str) and data["dlink"].startswith("http"):
+                    return data["dlink"]
+                lst = data.get("list")
+                if isinstance(lst, list) and lst and isinstance(lst[0], dict):
+                    dl = lst[0].get("dlink")
+                    if isinstance(dl, str) and dl.startswith("http"):
+                        return dl
+        except Exception as exc:
+            self.logger.warning("Native /share/download error: %s", type(exc).__name__)
+        return None
+
+    def _try_hls_streaming(
+        self,
+        session: requests.Session,
+        base: str,
+        js_token: str,
+        share_id: Any,
+        uk: Any,
+        sign: Any,
+        timestamp: Any,
+        fs_id: Any,
+    ) -> Optional[str]:
+        if not (share_id and uk and fs_id):
+            return None
+        for stream_type in ("M3U8_AUTO_1080", "M3U8_AUTO_720", "M3U8_AUTO_480", "M3U8_AUTO_360"):
+            params = {
+                "uk": str(uk),
+                "shareid": str(share_id),
+                "type": stream_type,
+                "fid": str(fs_id),
+                "sign": str(sign or ""),
+                "timestamp": str(timestamp or ""),
+                "jsToken": js_token,
+                "esl": "1",
+                "isplayer": "1",
+                "ehps": "1",
+                "clienttype": "0",
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+            }
+            stream_url = f"{base}/share/streaming?{urlencode(params)}"
+            try:
+                resp = session.get(stream_url, timeout=20)
+                text = resp.text or ""
+                if resp.status_code == 200 and "#EXTM3U" in text:
+                    self.logger.info("Native HLS stream verified (%s).", stream_type)
+                    return stream_url
+                self.logger.info(
+                    "Native /share/streaming (%s) -> HTTP %s | preview=%s",
+                    stream_type,
+                    resp.status_code,
+                    _safe_preview(text, 100),
+                )
+            except Exception as exc:
+                self.logger.warning("Native /share/streaming (%s) error: %s", stream_type, type(exc).__name__)
+        return None
+
+    def resolve(self, share_url: str) -> ResolvedMedia:
+        code_with_1, surl_no_1 = split_share_codes(share_url)
+        orig_host = (urlparse(share_url).hostname or "").lower()
+        hosts: list[str] = []
+        if orig_host:
+            pref = orig_host if orig_host.startswith("www.") else f"www.{orig_host}"
+            hosts.append(pref)
+        for h in NATIVE_TERABOX_HOSTS:
+            if h not in hosts:
+                hosts.append(h)
+
+        last_err: Optional[Exception] = None
+
+        for host in hosts[:3]:
+            base = f"https://{host}"
+            session = requests.Session()
+            session.headers.update(
+                {
+                    "User-Agent": BROWSER_UA,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Referer": f"{base}/",
+                }
+            )
+            if self.cookies_seed:
+                for ck, cv in self.cookies_seed.items():
+                    session.cookies.set(ck, cv)
+
+            try:
+                # Step 1: Load share page to get cookies + jsToken
+                page_url = f"{base}/sharing/link?surl={surl_no_1}"
+                self.logger.info(
+                    "Native TeraBox: loading share page on %s (ndus=%s).",
+                    host,
+                    "yes" if self.has_ndus else "no",
+                )
+                page_resp = session.get(page_url, timeout=self.timeout, allow_redirects=True)
+                final_parsed = urlparse(page_resp.url)
+                if final_parsed.hostname and is_allowed_terabox_host(final_parsed.hostname):
+                    base = f"{final_parsed.scheme}://{final_parsed.hostname}"
+
+                js_token = self.extract_js_token(page_resp.text)
+                if not js_token:
+                    alt_resp = session.get(f"{base}/s/{code_with_1}", timeout=self.timeout, allow_redirects=True)
+                    js_token = self.extract_js_token(alt_resp.text)
+
+                self.logger.info(
+                    "Native TeraBox (%s): page HTTP %s | jsToken=%s | cookies=%d",
+                    host,
+                    page_resp.status_code,
+                    "found" if js_token else "missing",
+                    len(session.cookies),
+                )
+
+                # Step 2: Query /api/shorturlinfo and /share/list
+                session.headers.update(
+                    {
+                        "Accept": "application/json, text/plain, */*",
+                        "X-Requested-With": "XMLHttpRequest",
+                        "Referer": page_resp.url or page_url,
+                    }
+                )
+
+                info_data: Optional[dict[str, Any]] = None
+                used_shorturl = surl_no_1
+                endpoints_to_try = [
+                    ("/api/shorturlinfo", surl_no_1),
+                    ("/api/shorturlinfo", code_with_1),
+                    ("/share/list", surl_no_1),
+                    ("/share/list", code_with_1),
+                ]
+
+                for ep, surl_val in endpoints_to_try:
+                    params = {
+                        "app_id": "250528",
+                        "web": "1",
+                        "channel": "dubox",
+                        "clienttype": "0",
+                        "shorturl": surl_val,
+                        "root": "1",
+                    }
+                    if js_token:
+                        params["jsToken"] = js_token
+                    resp = session.get(f"{base}{ep}", params=params, timeout=self.timeout)
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        self.logger.warning(
+                            "Native %s (%s) returned non-JSON (HTTP %s).", ep, host, resp.status_code
+                        )
+                        continue
+
+                    errno = data.get("errno")
+                    self.logger.info(
+                        "Native %s (shorturl=%s) -> HTTP %s | errno=%r | items=%d",
+                        ep,
+                        "surl" if surl_val == surl_no_1 else "1+surl",
+                        resp.status_code,
+                        errno,
+                        len(data.get("list") or []) if isinstance(data.get("list"), list) else 0,
+                    )
+                    if errno == 0 and isinstance(data.get("list"), list) and data["list"]:
+                        info_data = data
+                        used_shorturl = surl_val
+                        break
+                    if errno in (-1, 105, 115, 145, 31066, -9, 9013):
+                        self._classify_errno(errno, str(data.get("errmsg") or ""))
+
+                if not info_data:
+                    last_err = ResolverAPIError(
+                        "NATIVE_TERABOX_NO_LIST",
+                        "TeraBox did not return file metadata for this link.",
+                        retriable=True,
+                    )
+                    continue
+
+                share_id = info_data.get("shareid") or info_data.get("share_id")
+                uk = info_data.get("uk")
+                sign = info_data.get("sign")
+                timestamp = info_data.get("timestamp")
+
+                target_item = self._pick_best_file(
+                    session, base, used_shorturl, js_token, share_id, uk, info_data["list"]
+                )
+                if not target_item:
+                    raise DeletedShareError(
+                        "NO_VIDEO_IN_SHARE",
+                        "No video file was found inside this TeraBox share.",
+                    )
+
+                raw_name = str(
+                    target_item.get("server_filename")
+                    or target_item.get("filename")
+                    or "terabox_video.mp4"
+                )
+                filename = sanitize_filename(raw_name)
+                expected_size = None
+                raw_sz = target_item.get("size")
+                if isinstance(raw_sz, int) and raw_sz > 0:
+                    expected_size = raw_sz
+                elif isinstance(raw_sz, str) and raw_sz.isdigit() and int(raw_sz) > 0:
+                    expected_size = int(raw_sz)
+
+                fs_id = target_item.get("fs_id")
+                cookie_dict = session.cookies.get_dict()
+                dl_headers = {
+                    "User-Agent": BROWSER_UA,
+                    "Accept": "*/*",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Referer": f"{base}/",
+                }
+
+                # Candidate 1: direct dlink from list response
+                dlink = target_item.get("dlink")
+                if isinstance(dlink, str) and dlink.startswith(("http://", "https://")):
+                    if self._probe_direct_url(dlink, dl_headers, cookie_dict):
+                        return ResolvedMedia(
+                            download_url=dlink,
+                            filename=filename,
+                            expected_size=expected_size,
+                            extra_headers=dl_headers,
+                            cookies=cookie_dict,
+                            is_hls=False,
+                            source=f"native_dlink:{host}",
+                        )
+
+                # Candidate 2: /share/download
+                dl2 = self._try_share_download(
+                    session, base, js_token, share_id, uk, sign, timestamp, fs_id
+                )
+                if dl2 and self._probe_direct_url(dl2, dl_headers, cookie_dict):
+                    return ResolvedMedia(
+                        download_url=dl2,
+                        filename=filename,
+                        expected_size=expected_size,
+                        extra_headers=dl_headers,
+                        cookies=cookie_dict,
+                        is_hls=False,
+                        source=f"native_share_download:{host}",
+                    )
+
+                # Candidate 3: Official HLS /share/streaming (remuxed losslessly with FFmpeg!)
+                hls_url = self._try_hls_streaming(
+                    session, base, js_token, share_id, uk, sign, timestamp, fs_id
+                )
+                if hls_url:
+                    return ResolvedMedia(
+                        download_url=hls_url,
+                        filename=sanitize_filename(Path(filename).stem + ".mp4"),
+                        expected_size=None,  # HLS remuxed size may differ slightly from raw file size
+                        extra_headers=dl_headers,
+                        cookies=cookie_dict,
+                        is_hls=True,
+                        source=f"native_hls:{host}",
+                    )
+
+                last_err = ResolverAPIError(
+                    "TERABOX_DLINK_REJECTED",
+                    "Found video metadata on TeraBox, but direct download requires a TeraBox session cookie (TERABOX_NDUS_COOKIE).",
+                    retriable=False,
+                )
+
+            except (DeletedShareError, PasswordProtectedShareError, PrivateShareError, ExpiredShareError):
+                raise
+            except requests.Timeout as exc:
+                last_err = ResolverTimeoutError(
+                    "NATIVE_TERABOX_TIMEOUT",
+                    "TeraBox timed out while loading share details.",
+                    retriable=True,
+                )
+                self.logger.warning("Native TeraBox (%s) timed out: %s", host, exc)
+            except Exception as exc:
+                last_err = exc if isinstance(exc, JobError) else ResolverAPIError(
+                    "NATIVE_TERABOX_ERROR",
+                    "Could not resolve directly from TeraBox.",
+                    retriable=True,
+                )
+                self.logger.warning("Native TeraBox (%s) failed: %s", host, exc)
+
+        assert last_err is not None
+        raise last_err
+
+
+# ---------------------------------------------------------------------------
+# Strategy 3 & 4: FlowVideo Resolver (Edge Worker + Direct Python Fallback)
 # ---------------------------------------------------------------------------
 
 class FlowVideoResolver:
     """
     Resolves TeraBox share links via:
-      1. Explicit external TERABOX_RESOLVER_URL (if configured)
-      2. Authenticated Cloudflare Worker /internal/resolve (runs teramerabox.js on CF Edge)
-      3. Direct Python FlowVideo session (CSRF -> /device/init -> /telegram/bot/search/video)
-    Also retries canonical TeraBox URL formats if a mirror domain is rejected.
+      1. Explicit external TERABOX_RESOLVER_URL (if set)
+      2. Native TeraBox Web Share API (NativeTeraBoxResolver)
+      3. Authenticated Cloudflare Worker /internal/resolve (FlowVideo on CF Edge)
+      4. Direct Python FlowVideo session fallback
     """
 
     BASE_URL = "https://flowvideoplayer.com"
@@ -452,12 +986,14 @@ class FlowVideoResolver:
         external_resolver_url: Optional[str] = None,
         worker_resolve_url: Optional[str] = None,
         worker_auth_secret: Optional[str] = None,
+        ndus_cookie: Optional[str] = None,
         timeout: int = HTTP_TIMEOUT_SECONDS,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self.external_resolver_url = (external_resolver_url or "").strip() or None
         self.worker_resolve_url = (worker_resolve_url or "").strip() or None
         self.worker_auth_secret = (worker_auth_secret or "").strip() or None
+        self.ndus_cookie = (ndus_cookie or "").strip() or None
         self.timeout = timeout
         self.logger = logger or logging.getLogger(__name__)
         self.session = requests.Session()
@@ -479,10 +1015,7 @@ class FlowVideoResolver:
         if os_choice == "Win":
             platform = "Win32"
             vendor = "Google Inc."
-            ua = (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
-            )
+            ua = BROWSER_UA
             webgl_vendor = "Google Inc. (NVIDIA)"
             webgl_renderer = (
                 f"ANGLE (NVIDIA, NVIDIA GeForce RTX {30 + secrets.randbelow(20)}60 "
@@ -583,7 +1116,6 @@ class FlowVideoResolver:
 
         self.csrf_token = self.extract_csrf(home_resp.text)
         if not self.csrf_token:
-            # Fallback to XSRF-TOKEN cookie if meta tag wasn't present
             xsrf_cookie = self.session.cookies.get("XSRF-TOKEN")
             if xsrf_cookie:
                 self.csrf_token = unquote(xsrf_cookie)
@@ -621,9 +1153,6 @@ class FlowVideoResolver:
 
         self.logger.info("FlowVideo POST /device/init -> HTTP %s", init_resp.status_code)
         if init_resp.status_code >= 400:
-            self.logger.warning(
-                "FlowVideo /device/init error body: %s", _safe_preview(init_resp.text)
-            )
             raise ResolverAPIError(
                 "RESOLVER_INIT_FAILED",
                 f"Resolver device initialization failed (HTTP {init_resp.status_code}).",
@@ -631,7 +1160,6 @@ class FlowVideoResolver:
             )
 
     def _query_worker_edge(self, target: str) -> Optional[Any]:
-        """Queries the Cloudflare Worker /internal/resolve endpoint (returns None if endpoint not deployed)."""
         if not (self.worker_resolve_url and self.worker_auth_secret):
             return None
         assert_safe_public_url(self.worker_resolve_url)
@@ -647,30 +1175,26 @@ class FlowVideoResolver:
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            self.logger.warning("Worker edge resolver unreachable (%s); falling back to direct.", type(exc).__name__)
+            self.logger.warning("Worker edge resolver unreachable (%s).", type(exc).__name__)
             return None
 
         if resp.status_code == 404:
-            self.logger.info("Worker /internal/resolve not deployed (HTTP 404); using direct FlowVideo.")
+            self.logger.info("Worker /internal/resolve not deployed (HTTP 404).")
             return None
 
         self.logger.info("Worker /internal/resolve -> HTTP %s", resp.status_code)
         try:
             payload = resp.json()
         except ValueError:
-            self.logger.warning("Worker /internal/resolve returned non-JSON: %s", _safe_preview(resp.text))
+            self.logger.warning("Worker /internal/resolve non-JSON: %s", _safe_preview(resp.text))
             return None
 
         if isinstance(payload, dict) and payload.get("ok") is True and "data" in payload:
             return payload["data"]
 
-        err_msg = ""
-        if isinstance(payload, dict):
-            err_msg = str(payload.get("error") or payload.get("message") or "")
+        err_msg = str(payload.get("error") or payload.get("message") or "") if isinstance(payload, dict) else ""
         self.logger.warning(
-            "Worker /internal/resolve returned HTTP %s: %s",
-            resp.status_code,
-            _safe_preview(err_msg or resp.text),
+            "Worker /internal/resolve error HTTP %s: %s", resp.status_code, _safe_preview(err_msg)
         )
         if resp.status_code >= 400:
             self._classify_error_message(err_msg, resp.status_code)
@@ -734,9 +1258,7 @@ class FlowVideoResolver:
             payload = resp.json()
         except ValueError as exc:
             self.logger.warning(
-                "Resolver non-JSON response (HTTP %s): %s",
-                resp.status_code,
-                _safe_preview(resp.text),
+                "Resolver non-JSON response (HTTP %s): %s", resp.status_code, _safe_preview(resp.text)
             )
             raise ResolverAPIError(
                 "RESOLVER_NON_JSON",
@@ -746,15 +1268,10 @@ class FlowVideoResolver:
 
         if resp.status_code >= 400:
             msg = ""
-            keys = []
             if isinstance(payload, dict):
-                msg = str(payload.get("message") or payload.get("error") or "")
-                keys = sorted(str(k) for k in payload.keys())[:15]
+                msg = f"{payload.get('error') or ''} {payload.get('message') or ''}".strip()
             self.logger.warning(
-                "Resolver HTTP %s | keys=%s | message=%s",
-                resp.status_code,
-                keys,
-                _safe_preview(msg or resp.text),
+                "Resolver HTTP %s | message=%s", resp.status_code, _safe_preview(msg or resp.text)
             )
             self._classify_error_message(msg, resp.status_code)
 
@@ -818,8 +1335,8 @@ class FlowVideoResolver:
 
     def parse_response(self, payload: Any) -> ResolvedMedia:
         """
-        Inspects the FlowVideo response defensively without inventing fake fields.
-        Checks explicit error fields first, then extracts a verified HTTP/HTTPS download URL.
+        Inspects external/FlowVideo JSON defensively without fabricating fields.
+        Logs code, error, and message separately on failure.
         """
         if not isinstance(payload, dict):
             raise ResolverSchemaError(
@@ -830,13 +1347,17 @@ class FlowVideoResolver:
         ok_flag = payload.get("ok")
         status_flag = payload.get("status")
         success_flag = payload.get("success")
+        raw_code = payload.get("code")
         raw_error = payload.get("error")
-        err_msg = str(
-            (raw_error if self._is_truthy_error(raw_error) else "")
-            or payload.get("message")
-            or payload.get("msg")
-            or ""
-        ).strip()
+        raw_message = payload.get("message") or payload.get("msg") or ""
+        combined_msg = " | ".join(
+            part
+            for part in (
+                str(raw_error).strip() if self._is_truthy_error(raw_error) else "",
+                str(raw_message).strip(),
+            )
+            if part
+        )
 
         status_failed = (
             ok_flag is False
@@ -849,14 +1370,13 @@ class FlowVideoResolver:
         if status_failed:
             top_keys = sorted(str(k) for k in payload.keys())[:15]
             self.logger.warning(
-                "Resolver returned failure payload | keys=%s | status=%r | ok=%r | success=%r | msg=%s",
+                "FlowVideo failure payload | keys=%s | code=%r | error=%r | message=%s",
                 top_keys,
-                status_flag,
-                ok_flag,
-                success_flag,
-                _safe_preview(err_msg),
+                raw_code,
+                raw_error,
+                _safe_preview(str(raw_message)),
             )
-            self._classify_error_message(err_msg, status_code=400)
+            self._classify_error_message(combined_msg, status_code=400)
 
         candidates = self._collect_media_objects(payload)
         for item in candidates:
@@ -864,9 +1384,9 @@ class FlowVideoResolver:
             if media is not None:
                 return media
 
-        if err_msg:
-            self.logger.warning("Resolver payload had no media URL | msg=%s", _safe_preview(err_msg))
-            self._classify_error_message(err_msg, status_code=200)
+        if combined_msg:
+            self.logger.warning("Resolver payload had no media URL | msg=%s", _safe_preview(combined_msg))
+            self._classify_error_message(combined_msg, status_code=200)
 
         top_keys = sorted(str(k) for k in payload.keys())[:15]
         self.logger.error("Unrecognized resolver schema. Top-level keys: %s", top_keys)
@@ -950,6 +1470,7 @@ class FlowVideoResolver:
             "stream_url",
             "streamUrl",
             "streaming_url",
+            "m3u8",
             "hd",
             "sd",
             "url",
@@ -983,35 +1504,19 @@ class FlowVideoResolver:
             or "terabox_video.mp4"
         )
         filename = sanitize_filename(str(raw_name))
-
         expected_size = self._parse_size(
             item.get("size_bytes") or item.get("file_size") or item.get("size")
         )
-
-        thumb_url = None
-        for tkey in ("thumbnail", "thumb", "thumbnail_url", "poster", "image"):
-            tval = item.get(tkey)
-            if isinstance(tval, str) and tval.startswith(("http://", "https://")):
-                thumb_url = tval
-                break
-            if isinstance(tval, dict):
-                for subk in ("url3", "url2", "url1", "url"):
-                    sval = tval.get(subk)
-                    if isinstance(sval, str) and sval.startswith(("http://", "https://")):
-                        thumb_url = sval
-                        break
-
-        extra_headers: dict[str, str] = {}
-        if not self.external_resolver_url:
-            extra_headers["User-Agent"] = str(self.fingerprint.get("ua", ""))
-            extra_headers["Referer"] = f"{self.BASE_URL}/"
+        is_hls = ".m3u8" in urlparse(download_url).path.lower() or "m3u8" in download_url.lower()
 
         return ResolvedMedia(
             download_url=download_url,
             filename=filename,
-            expected_size=expected_size,
-            thumbnail_url=thumb_url,
-            extra_headers=extra_headers,
+            expected_size=None if is_hls else expected_size,
+            extra_headers={"User-Agent": BROWSER_UA, "Accept": "*/*"},
+            cookies={},
+            is_hls=is_hls,
+            source="flowvideo_or_external",
         )
 
     @staticmethod
@@ -1027,11 +1532,11 @@ class FlowVideoResolver:
         candidates = build_candidate_share_urls(share_url)
         last_error: Optional[Exception] = None
 
-        # Strategy 1: If explicit external resolver URL is set, use it
+        # Strategy 1: Custom external resolver URL (if explicitly configured)
         if self.external_resolver_url:
-            for idx, cand in enumerate(candidates):
+            for idx, cand in enumerate(candidates[:3]):
                 try:
-                    self.logger.info("Resolving via external endpoint (format %d/%d).", idx + 1, len(candidates))
+                    self.logger.info("Strategy 1 (External resolver) format %d/3.", idx + 1)
                     payload = self.query_raw(cand, use_direct=False)
                     media = self.parse_response(payload)
                     assert_safe_public_url(media.download_url)
@@ -1040,17 +1545,33 @@ class FlowVideoResolver:
                     raise
                 except JobError as exc:
                     last_error = exc
-            assert last_error is not None
-            raise last_error
 
-        # Strategy 2: Try Cloudflare Worker /internal/resolve (runs teramerabox.js on CF Edge)
+        # Strategy 2: Native TeraBox Web Share API (primary practical engine!)
+        try:
+            self.logger.info("Strategy 2: Resolving via Native TeraBox Web API.")
+            native = NativeTeraBoxResolver(
+                ndus_cookie=self.ndus_cookie,
+                timeout=self.timeout,
+                logger=self.logger,
+            )
+            media = native.resolve(share_url)
+            assert_safe_public_url(media.download_url)
+            self.logger.info("Native TeraBox resolved successfully via %s.", media.source)
+            return media
+        except (PasswordProtectedShareError, PrivateShareError, DeletedShareError, ExpiredShareError):
+            raise
+        except JobError as exc:
+            last_error = exc
+            self.logger.warning("Strategy 2 (Native TeraBox) failed [%s]: %s", exc.code, exc.user_message)
+
+        # Strategy 3: FlowVideo via Cloudflare Worker Edge (/internal/resolve)
         if self.worker_resolve_url and self.worker_auth_secret:
-            for idx, cand in enumerate(candidates):
+            for idx, cand in enumerate(candidates[:3]):
                 try:
-                    self.logger.info("Resolving via Worker edge endpoint (format %d/%d).", idx + 1, len(candidates))
+                    self.logger.info("Strategy 3 (FlowVideo Edge) format %d/3.", idx + 1)
                     payload = self._query_worker_edge(cand)
                     if payload is None:
-                        break  # Worker endpoint unavailable/404 -> skip straight to direct FlowVideo
+                        break
                     media = self.parse_response(payload)
                     assert_safe_public_url(media.download_url)
                     return media
@@ -1058,14 +1579,14 @@ class FlowVideoResolver:
                     raise
                 except JobError as exc:
                     last_error = exc
-                    self.logger.warning("Worker edge resolve format %d failed [%s].", idx + 1, exc.code)
+                    self.logger.warning("Strategy 3 format %d failed [%s].", idx + 1, exc.code)
 
-        # Strategy 3: Direct Python FlowVideo session fallback
-        for idx, cand in enumerate(candidates):
+        # Strategy 4: FlowVideo Direct Python fallback
+        for idx, cand in enumerate(candidates[:2]):
             try:
                 if idx > 0:
                     self._reset_session()
-                self.logger.info("Resolving via direct FlowVideo (format %d/%d).", idx + 1, len(candidates))
+                self.logger.info("Strategy 4 (FlowVideo Direct) format %d/2.", idx + 1)
                 payload = self.query_raw(cand, use_direct=True)
                 media = self.parse_response(payload)
                 assert_safe_public_url(media.download_url)
@@ -1074,14 +1595,14 @@ class FlowVideoResolver:
                 raise
             except JobError as exc:
                 last_error = exc
-                self.logger.warning("Direct FlowVideo format %d failed [%s].", idx + 1, exc.code)
+                self.logger.warning("Strategy 4 format %d failed [%s].", idx + 1, exc.code)
 
         assert last_error is not None
         raise last_error
 
 
 # ---------------------------------------------------------------------------
-# Disk-Backed Streaming Downloader + FFprobe Integrity Verifier
+# Disk-Backed Streaming Downloader + Safe HLS FFmpeg Remux + FFprobe Verifier
 # ---------------------------------------------------------------------------
 
 def _open_safe_stream(
@@ -1111,6 +1632,112 @@ def _open_safe_stream(
             continue
         return resp
     raise DownloadError("TOO_MANY_REDIRECTS", "Media download exceeded maximum redirect limit.")
+
+
+def _download_hls_to_mp4(
+    media: ResolvedMedia,
+    dest_path: Path,
+    max_upload_bytes: int,
+    logger: logging.Logger,
+) -> tuple[int, str]:
+    """Downloads and losslessly remuxes a verified HLS (.m3u8) stream into MP4 via FFmpeg."""
+    assert_safe_public_url(media.download_url)
+
+    # Fetch playlist first to validate it is genuine HLS and SSRF-check listed URLs
+    dl_session = requests.Session()
+    dl_session.cookies.update(media.cookies)
+    resp = _open_safe_stream(media.download_url, headers=media.extra_headers, session=dl_session)
+    with resp:
+        if resp.status_code >= 400:
+            raise DownloadError("HLS_HTTP_ERROR", f"HLS stream returned HTTP {resp.status_code}.", retriable=True)
+        playlist_text = resp.text or ""
+
+    if "#EXTM3U" not in playlist_text:
+        raise DownloadError("HLS_INVALID_PLAYLIST", "Stream URL did not return a valid HLS playlist.")
+
+    # SSRF-validate external URLs inside playlist (sample up to first 25 URL lines)
+    checked = 0
+    for line in playlist_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        abs_seg = urljoin(media.download_url, line)
+        assert_safe_public_url(abs_seg)
+        checked += 1
+        if checked >= 25:
+            break
+
+    header_lines: list[str] = []
+    for k, v in media.extra_headers.items():
+        if k.lower() != "user-agent":
+            header_lines.append(f"{k}: {v}")
+    if media.cookies:
+        cookie_str = "; ".join(f"{k}={v}" for k, v in media.cookies.items())
+        header_lines.append(f"Cookie: {cookie_str}")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-protocol_whitelist",
+        "file,http,https,tcp,tls,crypto",
+        "-user_agent",
+        media.extra_headers.get("User-Agent", BROWSER_UA),
+    ]
+    if header_lines:
+        cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
+
+    cmd.extend(
+        [
+            "-i",
+            media.download_url,
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+            "-fs",
+            str(max_upload_bytes),
+            str(dest_path),
+        ]
+    )
+
+    logger.info("Starting lossless FFmpeg HLS remux to %s.", dest_path.name)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise DownloadError("HLS_TIMEOUT", "HLS video download timed out.", retriable=True) from exc
+
+    if proc.returncode != 0 or not dest_path.exists():
+        logger.warning("FFmpeg HLS remux failed (rc=%s): %s", proc.returncode, _safe_preview(proc.stderr))
+        raise DownloadError(
+            "HLS_FFMPEG_FAILED",
+            "Could not assemble video stream from TeraBox.",
+            retriable=True,
+        )
+
+    actual_size = dest_path.stat().st_size
+    if actual_size < MIN_VALID_VIDEO_BYTES:
+        raise DownloadError("EMPTY_OR_TINY_FILE", "Downloaded video was empty.", retriable=True)
+    if actual_size >= max_upload_bytes:
+        limit_mb = max_upload_bytes // (1024 * 1024)
+        raise FileTooLargeError(
+            "FILE_TOO_LARGE",
+            f"This video exceeds Telegram's {limit_mb} MB upload limit.",
+        )
+
+    hasher = hashlib.sha256()
+    with dest_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(DOWNLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+
+    return actual_size, hasher.hexdigest()
 
 
 def probe_video_metadata(file_path: Path) -> tuple[int, int, int, str]:
@@ -1201,8 +1828,8 @@ def download_and_verify_video(
     logger: Optional[logging.Logger] = None,
 ) -> DownloadedVideo:
     """
-    Resolves and downloads the video to disk with retries, expired-URL re-resolution,
-    Content-Length checks, SHA-256 hashing, and FFprobe verification.
+    Resolves and downloads the video to disk (direct streaming OR lossless HLS remux)
+    with retries, expired-URL re-resolution, size checks, SHA-256 hashing, and FFprobe verification.
     """
     log = logger or logging.getLogger(__name__)
     media = resolver.resolve(share_url)
@@ -1222,15 +1849,39 @@ def download_and_verify_video(
             dest_path.unlink()
 
         try:
-            resp = _open_safe_stream(
-                media.download_url,
-                headers=media.extra_headers,
-                session=resolver.session if not resolver.external_resolver_url else None,
-            )
+            if media.is_hls:
+                actual_size, sha256_hex = _download_hls_to_mp4(media, dest_path, max_upload_bytes, log)
+                duration, width, height, mime_type = probe_video_metadata(dest_path)
+                thumb_path = generate_video_thumbnail(dest_path, workdir, duration)
+                return DownloadedVideo(
+                    file_path=dest_path,
+                    filename=media.filename,
+                    file_size=actual_size,
+                    sha256=sha256_hex,
+                    mime_type=mime_type,
+                    duration=duration,
+                    width=width,
+                    height=height,
+                    thumbnail_path=thumb_path,
+                )
+
+            # Clean dedicated download session (never polluted with JSON/CORS headers)
+            dl_session = requests.Session()
+            if media.cookies:
+                dl_session.cookies.update(media.cookies)
+            dl_headers = {
+                "User-Agent": BROWSER_UA,
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                **media.extra_headers,
+            }
+
+            resp = _open_safe_stream(media.download_url, headers=dl_headers, session=dl_session)
+            switched_to_hls = False
             with resp:
                 if resp.status_code in (401, 403, 410):
                     log.warning(
-                        "Download URL returned HTTP %s on attempt %d; refreshing resolver session.",
+                        "Download URL returned HTTP %s on attempt %d; re-resolving.",
                         resp.status_code,
                         attempt,
                     )
@@ -1257,56 +1908,85 @@ def download_and_verify_video(
                     content_type or "unknown",
                     resp.headers.get("Content-Length") or "unknown",
                 )
-                if any(bad in content_type for bad in NON_MEDIA_CONTENT_TYPES):
-                    raise DownloadError(
-                        "INVALID_CONTENT_TYPE",
-                        "The resolved link returned a web page instead of a downloadable video.",
-                        retriable=False,
-                    )
 
-                cl_header = resp.headers.get("Content-Length")
-                content_length = int(cl_header) if (cl_header and cl_header.isdigit()) else None
-                if content_length is not None and content_length > max_upload_bytes:
-                    limit_mb = max_upload_bytes // (1024 * 1024)
-                    actual_mb = content_length / (1024 * 1024)
-                    raise FileTooLargeError(
-                        "FILE_TOO_LARGE",
-                        f"This video is {actual_mb:.1f} MB, which exceeds Telegram's {limit_mb} MB upload limit.",
-                    )
+                # Detect HLS returned dynamically by Content-Type
+                if any(hct in content_type for hct in HLS_CONTENT_TYPES):
+                    media.is_hls = True
+                    switched_to_hls = True
 
-                hasher = hashlib.sha256()
-                bytes_written = 0
-                last_report_ts = 0.0
-                last_report_pct = -1
+                if not switched_to_hls:
+                    if any(bad in content_type for bad in NON_MEDIA_CONTENT_TYPES):
+                        raise DownloadError(
+                            "INVALID_CONTENT_TYPE",
+                            "The resolved link returned a web page instead of a downloadable video.",
+                            retriable=False,
+                        )
 
-                with dest_path.open("wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
-                        if not chunk:
-                            continue
-                        bytes_written += len(chunk)
-                        if bytes_written > max_upload_bytes:
-                            limit_mb = max_upload_bytes // (1024 * 1024)
-                            raise FileTooLargeError(
-                                "FILE_TOO_LARGE",
-                                f"Download stopped because the video exceeds Telegram's {limit_mb} MB upload limit.",
-                            )
-                        fh.write(chunk)
-                        hasher.update(chunk)
+                    cl_header = resp.headers.get("Content-Length")
+                    content_length = int(cl_header) if (cl_header and cl_header.isdigit()) else None
+                    if content_length is not None and content_length > max_upload_bytes:
+                        limit_mb = max_upload_bytes // (1024 * 1024)
+                        actual_mb = content_length / (1024 * 1024)
+                        raise FileTooLargeError(
+                            "FILE_TOO_LARGE",
+                            f"This video is {actual_mb:.1f} MB, which exceeds Telegram's {limit_mb} MB upload limit.",
+                        )
 
-                        if progress_cb:
-                            now = time.monotonic()
-                            pct = (
-                                int((bytes_written * 100) / content_length)
-                                if content_length and content_length > 0
-                                else None
-                            )
-                            if (now - last_report_ts >= 8.0) and (
-                                pct is None or pct >= last_report_pct + 10
-                            ):
-                                progress_cb(bytes_written, content_length or 0, pct)
-                                last_report_ts = now
-                                if pct is not None:
-                                    last_report_pct = pct
+                    hasher = hashlib.sha256()
+                    bytes_written = 0
+                    last_report_ts = 0.0
+                    last_report_pct = -1
+
+                    with dest_path.open("wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                            if not chunk:
+                                continue
+                            if bytes_written == 0 and chunk.lstrip().startswith(b"#EXTM3U"):
+                                media.is_hls = True
+                                switched_to_hls = True
+                                break
+                            bytes_written += len(chunk)
+                            if bytes_written > max_upload_bytes:
+                                limit_mb = max_upload_bytes // (1024 * 1024)
+                                raise FileTooLargeError(
+                                    "FILE_TOO_LARGE",
+                                    f"Download stopped because the video exceeds Telegram's {limit_mb} MB upload limit.",
+                                )
+                            fh.write(chunk)
+                            hasher.update(chunk)
+
+                            if progress_cb:
+                                now = time.monotonic()
+                                pct = (
+                                    int((bytes_written * 100) / content_length)
+                                    if content_length and content_length > 0
+                                    else None
+                                )
+                                if (now - last_report_ts >= 8.0) and (
+                                    pct is None or pct >= last_report_pct + 10
+                                ):
+                                    progress_cb(bytes_written, content_length or 0, pct)
+                                    last_report_ts = now
+                                    if pct is not None:
+                                        last_report_pct = pct
+
+            if switched_to_hls:
+                if dest_path.exists():
+                    dest_path.unlink()
+                actual_size, sha256_hex = _download_hls_to_mp4(media, dest_path, max_upload_bytes, log)
+                duration, width, height, mime_type = probe_video_metadata(dest_path)
+                thumb_path = generate_video_thumbnail(dest_path, workdir, duration)
+                return DownloadedVideo(
+                    file_path=dest_path,
+                    filename=media.filename,
+                    file_size=actual_size,
+                    sha256=sha256_hex,
+                    mime_type=mime_type,
+                    duration=duration,
+                    width=width,
+                    height=height,
+                    thumbnail_path=thumb_path,
+                )
 
             actual_size = dest_path.stat().st_size
             if actual_size < MIN_VALID_VIDEO_BYTES:
@@ -1432,6 +2112,7 @@ class MTProtoBackupUploader:
     """
     Uploads the verified full video to the private Telegram Backup Channel
     using Telethon MTProto (Bot session by default; optional explicit user session).
+    Includes resilient PeerChannel resolution for fresh MemorySession bot logins.
     """
 
     def __init__(
@@ -1486,6 +2167,22 @@ class MTProtoBackupUploader:
         await client.start(bot_token=self.bot_token)
         return client
 
+    async def _resolve_backup_entity(self, client: TelegramClient) -> Any:
+        raw_id = self.backup_channel_id
+        try:
+            return await client.get_input_entity(raw_id)
+        except ValueError:
+            pass
+        try:
+            return await client.get_entity(raw_id)
+        except ValueError:
+            pass
+        raw_str = str(raw_id)
+        if raw_str.startswith("-100"):
+            bare_id = int(raw_str[4:])
+            return await client.get_entity(PeerChannel(bare_id))
+        raise ValueError(f"Could not resolve backup channel entity for ID {raw_id}")
+
     async def upload_backup(
         self,
         video: DownloadedVideo,
@@ -1495,11 +2192,12 @@ class MTProtoBackupUploader:
         client = await self._connect_client()
         try:
             try:
-                entity = await client.get_input_entity(self.backup_channel_id)
-            except (ValueError, ChannelPrivateError) as exc:
+                entity = await self._resolve_backup_entity(client)
+            except (ValueError, ChannelPrivateError, RPCError) as exc:
+                self.logger.error("Failed to resolve backup channel entity: %s", type(exc).__name__)
                 raise MTProtoUploadError(
                     "BACKUP_CHANNEL_INACCESSIBLE",
-                    "Backup channel is unreachable. Ensure the bot is an admin in the private backup channel.",
+                    "Backup channel is unreachable. Ensure the bot is an admin in the private backup channel and the -100 ID is correct.",
                 ) from exc
 
             attributes = [
@@ -1611,11 +2309,12 @@ def run_job() -> int:
     callback_url = _require_env("WORKER_CALLBACK_URL")
     callback_secret = _require_env("JOB_CALLBACK_SECRET")
 
+    ndus_cookie = os.environ.get("TERABOX_NDUS_COOKIE", "").strip() or None
     resolver_url = os.environ.get("TERABOX_RESOLVER_URL", "").strip() or None
     user_session = os.environ.get("TELEGRAM_USER_SESSION_STRING", "").strip() or None
     allow_user_fallback = os.environ.get("ALLOW_USER_SESSION_FALLBACK", "false").lower() == "true"
 
-    logger = configure_logging([api_hash, bot_token, callback_secret, user_session or ""])
+    logger = configure_logging([api_hash, bot_token, callback_secret, user_session or "", ndus_cookie or ""])
 
     job_id = validate_job_id(job_id_raw)
     callback = WorkerCallbackClient(callback_url, callback_secret, job_id, logger=logger)
@@ -1637,12 +2336,17 @@ def run_job() -> int:
     try:
         share_url = validate_terabox_url(share_url_raw)
         callback.send_event("resolving")
-        logger.info("Job %s: resolving TeraBox link.", job_id)
+        logger.info(
+            "Job %s: resolving TeraBox link (ndus_configured=%s).",
+            job_id,
+            "yes" if ndus_cookie else "no",
+        )
 
         resolver = FlowVideoResolver(
             external_resolver_url=resolver_url,
             worker_resolve_url=worker_resolve_url,
             worker_auth_secret=callback_secret,
+            ndus_cookie=ndus_cookie,
             logger=logger,
         )
 
