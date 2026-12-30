@@ -2483,21 +2483,24 @@ def _download_hls_parallel_to_mp4(
                 cf.write(f"file '{sp.as_posix()}'\n")
 
         # Lossless remux (-c copy, NO scale filters!)
+        # Explicit `-f mp4` is REQUIRED because part_path ends in `.part`!
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-            "-protocol_whitelist", "file",
             "-f", "concat", "-safe", "0",
             "-i", str(concat_file),
             "-c", "copy", "-bsf:a", "aac_adtstoasc",
             "-movflags", "+faststart",
+            "-f", "mp4",
             str(part_path),
         ]
         logger.info("Losslessly remuxing %d HLS segments into MP4...", total_segs)
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
         if proc.returncode != 0 or not part_path.exists():
+            logger.warning("HLS remux attempt 1 failed (rc=%s): %s", proc.returncode, _safe_preview(proc.stderr))
             cmd2 = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
             proc2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=300, check=False)
             if proc2.returncode != 0 or not part_path.exists():
+                logger.error("HLS remux attempt 2 failed (rc=%s): %s", proc2.returncode, _safe_preview(proc2.stderr))
                 raise DownloadError("HLS_REMUX_FAILED", "Could not assemble HLS video segments.", retriable=True, category=ERR_HLS_FAILED)
 
         actual_size = part_path.stat().st_size
@@ -2540,6 +2543,7 @@ def _download_hls_ffmpeg_fallback(
         "-c", "copy",  # Lossless, preserves resolution & audio
         "-movflags", "+faststart",
         "-fs", str(max_upload_bytes),
+        "-f", "mp4",
         str(part_path),
     ])
     logger.info("Running hardened FFmpeg remote HLS remux (no file protocol)...")
