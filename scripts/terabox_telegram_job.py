@@ -156,6 +156,17 @@ MIN_FREE_DISK_HEADROOM_BYTES = 512 * 1024 * 1024  # Keep at least 512 MiB free
 MTPROTO_PART_SIZE = 512 * 1024  # 512 KB max MTProto chunk size
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".3gp"}
+SAFE_DOCUMENT_EXTENSIONS = {
+    ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+    ".apk", ".xapk", ".epub", ".mobi", ".txt", ".csv", ".doc", ".docx",
+    ".xls", ".xlsx", ".ppt", ".pptx", ".mp3", ".m4a", ".aac", ".flac",
+    ".ogg", ".wav", ".jpg", ".jpeg", ".png", ".webp", ".srt", ".ass", ".vtt",
+}
+BLOCKED_EXTENSIONS = {
+    ".exe", ".msi", ".bat", ".cmd", ".ps1", ".sh", ".bash", ".zsh",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".com", ".pif", ".jar",
+}
+ALLOWED_FILE_EXTENSIONS = VIDEO_EXTENSIONS | SAFE_DOCUMENT_EXTENSIONS
 NON_MEDIA_CONTENT_TYPES = ("text/html", "application/json", "application/xml")
 HLS_CONTENT_TYPES = ("application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl")
 BENIGN_ERROR_VALUES = {"", "0", "false", "none", "null", "ok", "success"}
@@ -801,14 +812,19 @@ def assert_safe_public_url(url: str) -> None:
             raise DownloadError("SSRF_BLOCKED", "Resolved media host points to a private network.")
 
 
-def sanitize_filename(name: str, default_ext: str = ".mp4") -> str:
-    base = Path(name or "terabox_video").name
+def sanitize_filename(name: str, default_ext: str = ".bin") -> str:
+    base = Path(name or "terabox_file").name
     base = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", base).strip(" .")
     if not base:
-        base = "terabox_video"
-    stem = Path(base).stem[:140] or "terabox_video"
+        base = "terabox_file"
+    stem = Path(base).stem[:140] or "terabox_file"
     ext = Path(base).suffix.lower()
-    if ext not in VIDEO_EXTENSIONS:
+    if ext in BLOCKED_EXTENSIONS:
+        raise UnsupportedDomainError(
+            "BLOCKED_FILE_TYPE",
+            f"Executable file type ({ext}) is blocked for security.",
+        )
+    if ext not in ALLOWED_FILE_EXTENSIONS:
         ext = default_ext
     return f"{stem}{ext}"
 
@@ -942,6 +958,7 @@ class DownloadedVideo:
     height: int
     quality: QualityTelemetry
     thumbnail_path: Optional[Path] = None
+    media_kind: str = "video"  # "video" | "document"
 
 
 @dataclass
@@ -1243,9 +1260,10 @@ class NativeTeraBoxResolver:
     def _is_video_item(item: dict[str, Any]) -> bool:
         if str(item.get("isdir", "0")) == "1":
             return False
-        category = str(item.get("category", ""))
-        name = str(item.get("server_filename") or item.get("filename") or "").lower()
-        return category == "1" or any(name.endswith(ext) for ext in VIDEO_EXTENSIONS)
+        ext = Path(str(item.get("server_filename") or item.get("filename") or "")).suffix.lower()
+        if ext in BLOCKED_EXTENSIONS:
+            return False
+        return True
 
     def _collect_videos(
         self,
@@ -1557,7 +1575,7 @@ class NativeTeraBoxResolver:
                     session, base, used_shorturl, js_token, share_id, uk, info_data["list"]
                 )
                 if not all_videos:
-                    raise DeletedShareError("NO_VIDEO_IN_SHARE", "No playable video file was found in this TeraBox link.")
+                    raise DeletedShareError("NO_FILE_IN_SHARE", "No downloadable file was found in this TeraBox link.")
 
                 # Multi-file share support (Phase 10.5)
                 target_item: Optional[dict[str, Any]] = None
@@ -2838,6 +2856,34 @@ def download_and_verify_video(
         try:
             dest_path, actual_size, sha256_hex = _execute_media_download(media)
 
+            ext_lower = dest_path.suffix.lower()
+            is_video_file = media.is_hls or (ext_lower in VIDEO_EXTENSIONS)
+
+            if not is_video_file:
+                # Reject HTML/error pages disguised as files
+                head = dest_path.read_bytes()[:512].lstrip().lower()
+                if head.startswith((b"<!doctype html", b"<html", b"<head", b"<?xml")):
+                    raise MediaValidationError(
+                        "HTML_INSTEAD_OF_FILE",
+                        "The shared link returned a web page instead of a downloadable file.",
+                    )
+                guessed_mime, _ = mimetypes.guess_type(dest_path.name)
+                doc_mime = guessed_mime or "application/octet-stream"
+                telemetry.actual_video_quality = "document"
+                return DownloadedVideo(
+                    file_path=dest_path,
+                    filename=dest_path.name,
+                    file_size=actual_size,
+                    sha256=sha256_hex,
+                    mime_type=doc_mime,
+                    duration=0,
+                    width=0,
+                    height=0,
+                    quality=telemetry,
+                    thumbnail_path=None,
+                    media_kind="document",
+                )
+
             # FFprobe integrity & real dimension verification (Phase 3.5)
             duration, dl_w, dl_h, _ = probe_video_metadata(dest_path)
             actual_q = classify_resolution(dl_w, dl_h)
@@ -2846,8 +2892,6 @@ def download_and_verify_video(
             telemetry.actual_video_quality = actual_q
 
             # QUALITY MISMATCH GUARD:
-            # If we downloaded via HLS and FFprobe proves actual resolution is below requested
-            # (e.g. TeraBox M3U8_AUTO_720 silently returned 854x480!), retry with Original Direct!
             if media.is_hls and req_q != "best" and not quality_meets_request(actual_q, req_q):
                 if media.direct_fallback_url:
                     log.warning(
@@ -3138,16 +3182,26 @@ class MTProtoBackupUploader:
                     "Unable to process delivery right now. Please try again in a moment.",
                 ) from exc
 
-            attributes = [
-                DocumentAttributeVideo(
-                    duration=video.duration,
-                    w=video.width,
-                    h=video.height,
-                    supports_streaming=True,
-                ),
-                DocumentAttributeFilename(file_name=video.filename),
-            ]
-            caption = f"{video.filename}\n{video.width}x{video.height} ({video.quality.actual_video_quality})\nJob: {job_id}\n{BRAND_FOOTER}"
+            is_vid_upload = video.media_kind == "video" and video.width > 0 and video.height > 0
+            attributes = (
+                [
+                    DocumentAttributeVideo(
+                        duration=video.duration,
+                        w=video.width,
+                        h=video.height,
+                        supports_streaming=True,
+                    ),
+                    DocumentAttributeFilename(file_name=video.filename),
+                ]
+                if is_vid_upload
+                else [DocumentAttributeFilename(file_name=video.filename)]
+            )
+            meta_line = (
+                f"{video.width}x{video.height} ({video.quality.actual_video_quality})"
+                if is_vid_upload
+                else f"File ({video.mime_type})"
+            )
+            caption = f"{video.filename}\n{meta_line}\nJob: {job_id}\n{BRAND_FOOTER}"
 
             upload_target: Any = str(video.file_path)
             if video.file_size > 10 * 1024 * 1024:
@@ -3181,11 +3235,11 @@ class MTProtoBackupUploader:
                         entity,
                         file=upload_target,
                         caption=caption,
-                        thumb=str(video.thumbnail_path) if video.thumbnail_path else None,
+                        thumb=str(video.thumbnail_path) if (is_vid_upload and video.thumbnail_path) else None,
                         mime_type=video.mime_type,
                         attributes=attributes,
-                        supports_streaming=True,
-                        force_document=False,
+                        supports_streaming=is_vid_upload,
+                        force_document=not is_vid_upload,
                         part_size_kb=512,
                         progress_callback=_telethon_progress if isinstance(upload_target, str) else None,
                     )
@@ -3409,6 +3463,7 @@ def run_job() -> int:
                 "duration": video.duration,
                 "width": video.width,
                 "height": video.height,
+                "media_kind": video.media_kind,
                 "sha256": video.sha256,
                 "elapsed_sec": total_elapsed,
                 **q_dict,
