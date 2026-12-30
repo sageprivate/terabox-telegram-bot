@@ -128,7 +128,7 @@ SHARE_CODE_PATH_RE = re.compile(r"/s/([A-Za-z0-9_-]{4,64})")
 CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 # Quality tiers ordered by canonical short-side height (orientation-aware)
-VALID_QUALITY_PREFERENCES = ("best", "1080p", "720p", "480p", "360p")
+VALID_QUALITY_PREFERENCES = ("480p", "360p")
 QUALITY_TARGET_HEIGHT: dict[str, int] = {
     "2160p": 2160,
     "1440p": 1440,
@@ -418,8 +418,8 @@ def compute_adaptive_concurrency(
 
     aria2_conn = min(12, max(6, cpus * 3))
     range_w = min(8, max(4, cpus * 2))
-    hls_w = min(16, max(8, cpus * 4))
-    mtproto_w = min(6, max(4, cpus + 2))
+    hls_w = min(24, max(16, cpus * 6))
+    mtproto_w = min(8, max(6, cpus * 2))
     return ConcurrencyProfile(
         aria2_connections=aria2_conn,
         range_workers=range_w,
@@ -454,20 +454,12 @@ def assert_sufficient_disk_space(path: Path, required_bytes: int) -> None:
 # ---------------------------------------------------------------------------
 
 def normalize_quality_preference(raw: Optional[str]) -> str:
-    val = str(raw or "best").strip().lower()
-    if val in VALID_QUALITY_PREFERENCES:
-        return val
-    if val in ("original", "auto", "max", "highest"):
-        return "best"
-    if val in ("1080", "fhd", "fullhd"):
-        return "1080p"
-    if val in ("720", "hd"):
-        return "720p"
-    if val in ("480", "sd"):
-        return "480p"
-    if val in ("360",):
+    """Caps max default quality at 480p for unthrottled fast TeraBox HLS downloads."""
+    val = str(raw or "480p").strip().lower()
+    if val in ("360p", "360"):
         return "360p"
-    return "best"
+    # Any higher/default/best request maps cleanly to max 480p fast stream
+    return "480p"
 
 
 def classify_resolution(width: int, height: int) -> str:
@@ -1420,22 +1412,12 @@ class NativeTeraBoxResolver:
         if not (share_id and uk and fs_id):
             return {}, None
 
-        tier_order = [
-            ("1080p", "M3U8_AUTO_1080"),
-            ("720p", "M3U8_AUTO_720"),
-            ("480p", "M3U8_AUTO_480"),
-            ("360p", "M3U8_AUTO_360"),
-        ]
         req = normalize_quality_preference(requested_quality)
-        if req != "best":
-            # Put requested tier first, followed by higher tiers, then lower tiers
-            req_h = QUALITY_TARGET_HEIGHT.get(req, 0)
-            tier_order.sort(
-                key=lambda item: (
-                    0 if item[0] == req else (1 if QUALITY_TARGET_HEIGHT[item[0]] > req_h else 2),
-                    -QUALITY_TARGET_HEIGHT[item[0]],
-                )
-            )
+        tier_order = (
+            [("360p", "M3U8_AUTO_360"), ("480p", "M3U8_AUTO_480")]
+            if req == "360p"
+            else [("480p", "M3U8_AUTO_480"), ("360p", "M3U8_AUTO_360")]
+        )
 
         found: dict[str, str] = {}
         first_type: Optional[str] = None
@@ -1623,7 +1605,36 @@ class NativeTeraBoxResolver:
                     "Referer": f"{base}/",
                 }
 
-                # Probe direct download candidates first (preserves 100% original resolution!)
+                # FAST-FIRST MODE (Max 480p):
+                # 1. Discover unthrottled TeraBox HLS (480p / 360p) FIRST — skips 0.06 MB/s dlink throttling!
+                hls_map, hls_first_type = self._discover_hls_streams(
+                    session, base, js_token, share_id, uk, sign, timestamp, fs_id, req_q
+                )
+
+                if hls_map:
+                    chosen_q = req_q if req_q in hls_map else (
+                        "480p" if "480p" in hls_map else next(iter(hls_map.keys()))
+                    )
+                    self.logger.info(
+                        "Fast HLS mode selected (%s) -> skipping throttled direct dlink.",
+                        chosen_q,
+                    )
+                    return ResolvedMedia(
+                        download_url=hls_map[chosen_q],
+                        filename=sanitize_filename(Path(filename).stem + ".mp4"),
+                        expected_size=None,
+                        extra_headers=dl_headers,
+                        cookies=cookie_dict,
+                        is_hls=True,
+                        direct_fallback_url=None,
+                        hls_candidates=hls_map,
+                        hls_requested_type=f"M3U8_AUTO_{chosen_q[:-1]}",
+                        resolver_quality=chosen_q,
+                        supports_range=False,
+                        source=f"fast_hls_{chosen_q}:{host}",
+                    )
+
+                # 2. Fallback to direct download ONLY if HLS is unavailable for this video
                 direct_url: Optional[str] = None
                 direct_range = False
                 direct_size = expected_size
@@ -1657,31 +1668,6 @@ class NativeTeraBoxResolver:
                             )
                             direct_src = f"native_share_download:{host}"
 
-                # Discover HLS endpoints (used if user explicitly requested 480p/360p, or as quality-matched fallback)
-                hls_map, hls_first_type = self._discover_hls_streams(
-                    session, base, js_token, share_id, uk, sign, timestamp, fs_id, req_q
-                )
-
-                # QUALITY PRESERVATION DECISION MATRIX (Phase 3.3):
-                # 1. If user explicitly requested 480p or 360p and that HLS tier exists, use HLS!
-                if req_q in ("480p", "360p") and req_q in hls_map:
-                    return ResolvedMedia(
-                        download_url=hls_map[req_q],
-                        filename=sanitize_filename(Path(filename).stem + ".mp4"),
-                        expected_size=None,
-                        extra_headers=dl_headers,
-                        cookies=cookie_dict,
-                        is_hls=True,
-                        direct_fallback_url=direct_url,
-                        hls_candidates=hls_map,
-                        hls_requested_type=f"M3U8_AUTO_{req_q[:-1]}",
-                        resolver_quality=req_q,
-                        supports_range=False,
-                        source=f"native_hls_{req_q}:{host}",
-                    )
-
-                # 2. For 'best', '1080p', or '720p': ALWAYS prefer Original Direct download!
-                #    Never silently downgrade original direct video to 480p HLS just for speed!
                 if direct_url:
                     return ResolvedMedia(
                         download_url=direct_url,
@@ -1691,50 +1677,12 @@ class NativeTeraBoxResolver:
                         cookies=cookie_dict,
                         is_hls=False,
                         direct_fallback_url=direct_url,
-                        hls_candidates=hls_map,
-                        hls_requested_type=hls_first_type,
+                        hls_candidates={},
+                        hls_requested_type=None,
                         resolver_quality="original",
                         supports_range=direct_range,
                         direct_speed_mbps=direct_speed,
                         source=direct_src,
-                    )
-
-                # 3. Direct unavailable -> select highest quality-compatible HLS stream
-                if hls_map:
-                    chosen_q: Optional[str] = None
-                    if req_q in hls_map:
-                        chosen_q = req_q
-                    else:
-                        ordered_avail = sorted(
-                            hls_map.keys(),
-                            key=lambda q: QUALITY_TARGET_HEIGHT.get(q, 0),
-                            reverse=True,
-                        )
-                        top_q = ordered_avail[0]
-                        if req_q == "best" or quality_meets_request(top_q, req_q) or allow_quality_fallback:
-                            chosen_q = top_q
-                        else:
-                            raise QualityMismatchError(
-                                f"Requested {req_q} is unavailable for this video (highest stream available is {top_q}).",
-                                requested_quality=req_q,
-                                actual_quality=top_q,
-                                actual_width=0,
-                                actual_height=0,
-                            )
-
-                    assert chosen_q is not None
-                    return ResolvedMedia(
-                        download_url=hls_map[chosen_q],
-                        filename=sanitize_filename(Path(filename).stem + ".mp4"),
-                        expected_size=None,
-                        extra_headers=dl_headers,
-                        cookies=cookie_dict,
-                        is_hls=True,
-                        hls_candidates=hls_map,
-                        hls_requested_type=f"M3U8_AUTO_{chosen_q[:-1]}",
-                        resolver_quality=chosen_q,
-                        supports_range=False,
-                        source=f"native_hls:{host}",
                     )
 
                 last_err = ResolverAPIError(
@@ -2754,9 +2702,9 @@ def download_and_verify_video(
     resolver: MediaResolverOrchestrator,
     workdir: Path,
     max_upload_bytes: int,
-    requested_quality: str = "best",
+    requested_quality: str = "480p",
     selected_fs_id: Optional[str] = None,
-    allow_quality_fallback: bool = False,
+    allow_quality_fallback: bool = True,
     progress_cb: Optional[Callable[[int, int, Optional[int], float], None]] = None,
     stage_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
@@ -3323,9 +3271,9 @@ def run_job() -> int:
 
     try:
         # 1. Retrieve share_url & job preferences securely from Worker /internal/job-input
-        requested_quality = "best"
+        requested_quality = "480p"
         selected_fs_id: Optional[str] = None
-        allow_quality_fallback = False
+        allow_quality_fallback = True
 
         input_url = derive_worker_endpoint(callback_url, "/internal/job-input")
         if not legacy_share_url and input_url:
@@ -3333,7 +3281,7 @@ def run_job() -> int:
             raw_share_url = str(job_input.get("share_url", ""))
             requested_quality = normalize_quality_preference(job_input.get("requested_quality"))
             selected_fs_id = str(job_input.get("selected_fs_id") or "") or None
-            allow_quality_fallback = bool(job_input.get("allow_quality_fallback", False))
+            allow_quality_fallback = bool(job_input.get("allow_quality_fallback", True))
         elif legacy_share_url:
             raw_share_url = legacy_share_url
         else:
