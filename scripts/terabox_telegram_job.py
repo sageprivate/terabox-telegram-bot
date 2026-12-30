@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """
-MSMxS.A.G.E — TeraBox Full Video Telegram Downloader (GitHub Actions Backend v3)
+MSMxS.A.G.E — TeraBox Full Video Telegram Downloader (GitHub Actions Backend v4 Turbo)
 
-Practical, multi-strategy production pipeline:
+High-speed production pipeline:
 1. Validates job_id and TeraBox share URL against strict domain allowlist.
-2. Resolves downloadable video using a layered resolver engine:
-   - Strategy 1: Custom TERABOX_RESOLVER_URL (if configured)
-   - Strategy 2: Native TeraBox Web Share API (www.1024terabox.com / www.terabox.app / www.terabox.com)
-       * Supports optional TERABOX_NDUS_COOKIE secret for 100%-reliable direct downloads
-       * Automatically opens single-level/nested folders (isdir == 1) to find the video
-       * Tries direct dlink -> /share/download -> HLS /share/streaming (M3U8_AUTO_1080/720/480/360)
-   - Strategy 3: FlowVideo via Cloudflare Worker Edge (/internal/resolve) with fixed URL formats
-   - Strategy 4: FlowVideo Direct Python fallback
-3. Downloads the full video to disk (clean streaming HTTP download OR lossless FFmpeg HLS remux)
-   with SSRF protection on every hop, size-limit enforcement, SHA-256 hashing, FFprobe verification,
-   and JPEG thumbnail extraction.
-4. Uploads the verified full video to the private Telegram Backup Channel via Telethon MTProto
-   (with robust PeerChannel resolution for fresh MemorySession bots) and verifies the message ID.
-5. Reports verified backup metadata to the Cloudflare Worker callback endpoint for zero-double-upload
-   server-side copyMessage delivery to the original requesting user.
+2. Resolves downloadable media + optional HLS fallback via layered resolvers:
+   - Custom TERABOX_RESOLVER_URL (if set)
+   - Native TeraBox Web API (with optional TERABOX_NDUS_COOKIE + folder recursion)
+   - FlowVideo Edge Worker (/internal/resolve) & Direct fallback
+3. Turbo disk-backed download:
+   - Primary: aria2c 16-connection parallel downloader (with Python 8-thread HTTP Range fallback)
+   - Smart Throttle Watchdog: if direct TeraBox dlink is throttled (<450 KB/s sustained for 35s on
+     files >40 MB) and an HLS video stream is available, auto-switches to 12-thread Parallel HLS
+     segment download + lossless FFmpeg remux!
+   - Live progress (% + MB + MB/s) printed every 5s in GitHub logs & sent to Telegram.
+   - Optional lossless MKV -> MP4 remux for native Telegram inline playback.
+4. Turbo MTProto Upload:
+   - Parallel SaveBigFilePartRequest uploader (6 concurrent 512 KB workers) for files > 10 MB,
+     with FloodWait handling, retries, and safe fallback to standard Telethon send_file.
+   - Verifies backup message ID in private backup channel.
+5. Triggers Cloudflare Worker server-side copyMessage delivery to the original requesting user.
 
 Made by MSMxS.A.G.E
 """
@@ -26,10 +27,12 @@ Made by MSMxS.A.G.E
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -39,6 +42,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,7 +59,13 @@ from telethon.errors import (
     RPCError,
 )
 from telethon.sessions import MemorySession, StringSession
-from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, PeerChannel
+from telethon.tl.functions.upload import SaveBigFilePartRequest
+from telethon.tl.types import (
+    DocumentAttributeFilename,
+    DocumentAttributeVideo,
+    InputFileBig,
+    PeerChannel,
+)
 
 # ---------------------------------------------------------------------------
 # Constants & Allowlists
@@ -104,12 +114,10 @@ JOB_ID_PATTERN = re.compile(r"^tb_[A-Za-z0-9_-]{8,64}$")
 SURL_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 SHARE_CODE_PATH_RE = re.compile(r"/s/([A-Za-z0-9_-]{4,64})")
 
-# Telegram standard MTProto upload limit for bot accounts (2000 MiB = 2,097,152,000 bytes)
-BOT_MAX_UPLOAD_BYTES = 2000 * 1024 * 1024
-# Optional Telegram Premium user-session limit (4000 MiB) if explicitly opted in
-PREMIUM_MAX_UPLOAD_BYTES = 4000 * 1024 * 1024
+BOT_MAX_UPLOAD_BYTES = 2000 * 1024 * 1024  # 2000 MiB standard bot MTProto limit
+PREMIUM_MAX_UPLOAD_BYTES = 4000 * 1024 * 1024  # 4000 MiB optional user-session limit
 
-DOWNLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_REDIRECT_HOPS = 10
 HTTP_TIMEOUT_SECONDS = 35
 DOWNLOAD_READ_TIMEOUT_SECONDS = 60
@@ -117,6 +125,18 @@ MAX_DOWNLOAD_RETRIES = 3
 MAX_UPLOAD_RETRIES = 3
 MAX_FLOODWAIT_SECONDS = 300
 MIN_VALID_VIDEO_BYTES = 1024
+
+# Turbo speed settings
+ARIA2_CONNECTIONS = 16
+PYTHON_RANGE_WORKERS = 8
+HLS_SEGMENT_WORKERS = 12
+MTPROTO_UPLOAD_WORKERS = 6
+MTPROTO_PART_SIZE = 512 * 1024  # 512 KB (Telegram max part size)
+
+# Throttle watchdog: if >40 MB file stays below 450 KB/s for 35s, switch to fast HLS stream
+THROTTLE_FILE_MIN_BYTES = 40 * 1024 * 1024
+THROTTLE_CHECK_AFTER_SEC = 35.0
+THROTTLE_MIN_SPEED_BPS = 450 * 1024
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".3gp"}
 NON_MEDIA_CONTENT_TYPES = ("text/html", "application/json", "application/xml")
@@ -129,8 +149,6 @@ BENIGN_ERROR_VALUES = {"", "0", "false", "none", "null", "ok", "success"}
 # ---------------------------------------------------------------------------
 
 class JobError(Exception):
-    """Base error carrying a safe user-facing message and error code."""
-
     def __init__(self, code: str, user_message: str, retriable: bool = False) -> None:
         super().__init__(user_message)
         self.code = code
@@ -178,6 +196,11 @@ class DownloadError(JobError):
     pass
 
 
+class ThrottledDownloadError(DownloadError):
+    """Internal signal that direct dlink is severely throttled and HLS fallback should run."""
+    pass
+
+
 class MediaValidationError(JobError):
     pass
 
@@ -199,8 +222,6 @@ class BackupVerificationError(JobError):
 # ---------------------------------------------------------------------------
 
 class SecretRedactingFilter(logging.Filter):
-    """Redacts known secret values, cookies, and signed query parameters from logs."""
-
     SENSITIVE_QUERY_RE = re.compile(
         r"([?&](?:sign|sig|token|access_token|auth|expires|key|secret|s|hdnea|policy|ndus|jsToken|bdstoken)=)[^&\s]+",
         re.IGNORECASE,
@@ -266,7 +287,6 @@ def is_allowed_terabox_host(hostname: str) -> bool:
 
 
 def validate_terabox_url(raw_url: str) -> str:
-    """Validates and normalizes a user-supplied TeraBox share URL."""
     url = (raw_url or "").strip()
     if not url or len(url) > 2048:
         raise InvalidURLError("INVALID_URL", "Please send a valid TeraBox share link.")
@@ -296,7 +316,6 @@ def validate_terabox_url(raw_url: str) -> str:
 
 
 def extract_share_code(share_url: str) -> Optional[str]:
-    """Extracts the share identifier from /s/<code> or ?surl=<code>."""
     parsed = urlparse(share_url.strip())
     m = SHARE_CODE_PATH_RE.search(parsed.path)
     if m:
@@ -309,7 +328,6 @@ def extract_share_code(share_url: str) -> Optional[str]:
 
 
 def split_share_codes(share_url: str) -> tuple[str, str]:
-    """Returns (code_with_1, surl_without_1) for a validated TeraBox share URL."""
     code = extract_share_code(share_url)
     if not code:
         raise InvalidURLError("INVALID_SHARE_PATH", "Could not extract TeraBox share code.")
@@ -319,10 +337,6 @@ def split_share_codes(share_url: str) -> tuple[str, str]:
 
 
 def build_candidate_share_urls(share_url: str) -> list[str]:
-    """
-    Returns ordered TeraBox URL formats for FlowVideo / external resolvers,
-    preserving the exact teramerabox.js format (with leading 1) as well as canonical domains.
-    """
     original = share_url.strip()
     candidates: list[str] = []
     code = extract_share_code(original)
@@ -351,7 +365,6 @@ def derive_worker_resolve_url(callback_url: str) -> Optional[str]:
 
 
 def parse_ndus_cookie(raw_cookie: Optional[str]) -> dict[str, str]:
-    """Accepts either a raw ndus token value or a full Cookie header string."""
     val = (raw_cookie or "").strip()
     if not val:
         return {}
@@ -384,7 +397,6 @@ def _is_forbidden_ip(ip_str: str) -> bool:
 
 
 def assert_safe_public_url(url: str) -> None:
-    """Prevents SSRF by validating scheme, host, and resolved DNS IP addresses."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise DownloadError("UNSAFE_URL", "Resolved media URL uses an unsupported scheme.")
@@ -422,7 +434,6 @@ def assert_safe_public_url(url: str) -> None:
 
 
 def sanitize_filename(name: str, default_ext: str = ".mp4") -> str:
-    """Produces a safe filesystem and Telegram filename without path traversal."""
     base = Path(name or "terabox_video").name
     base = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", base).strip(" .")
     if not base:
@@ -441,6 +452,17 @@ def _safe_preview(text: str, limit: int = 240) -> str:
     return cleaned[:limit]
 
 
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(DOWNLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
@@ -454,6 +476,8 @@ class ResolvedMedia:
     extra_headers: dict[str, str] = field(default_factory=dict)
     cookies: dict[str, str] = field(default_factory=dict)
     is_hls: bool = False
+    hls_fallback_url: Optional[str] = None
+    supports_range: bool = False
     source: str = "unknown"
 
 
@@ -479,25 +503,16 @@ class BackupResult:
 
 
 # ---------------------------------------------------------------------------
-# Strategy 2: Native TeraBox Web Share Resolver (Zero 3rd-Party Dependency!)
+# Strategy 2: Native TeraBox Web Share Resolver
 # ---------------------------------------------------------------------------
 
 class NativeTeraBoxResolver:
-    """
-    Resolves public TeraBox share links directly against TeraBox's own web API:
-      1. Fetches the share page to obtain session cookies + jsToken.
-      2. Queries /api/shorturlinfo and /share/list (recursing into folders if needed).
-      3. Returns a verified direct dlink, /share/download URL, or HLS /share/streaming playlist.
-    Works in public mode AND with an optional TERABOX_NDUS_COOKIE secret for 100% reliability.
-    """
-
     JSTOKEN_PATTERNS = (
         re.compile(r'fn%28%22([A-Fa-f0-9]{32,256})%22%29'),
         re.compile(r'fn\(["\']([A-Fa-f0-9]{32,256})["\']\)'),
         re.compile(r'"jsToken"\s*:\s*"([A-Fa-f0-9]{32,256})"'),
         re.compile(r'jsToken\s*=\s*["\']([A-Fa-f0-9]{32,256})["\']'),
     )
-    BDSTOKEN_RE = re.compile(r'"bdstoken"\s*:\s*"([A-Za-z0-9_-]{8,128})"')
 
     def __init__(
         self,
@@ -518,11 +533,6 @@ class NativeTeraBoxResolver:
                 return m.group(1)
         return ""
 
-    @classmethod
-    def extract_bdstoken(cls, html: str) -> str:
-        m = cls.BDSTOKEN_RE.search(html or "")
-        return m.group(1) if m else ""
-
     @staticmethod
     def _classify_errno(errno: Any, errmsg: str = "") -> None:
         try:
@@ -532,10 +542,7 @@ class NativeTeraBoxResolver:
         if code == 0:
             return
         if code in (-1, 105, 115, 145, 31066, -12):
-            raise DeletedShareError(
-                "DELETED_SHARE",
-                "This TeraBox share has been deleted or expired.",
-            )
+            raise DeletedShareError("DELETED_SHARE", "This TeraBox share has been deleted or expired.")
         if code in (-9, 9013, 9019):
             raise PasswordProtectedShareError(
                 "PASSWORD_PROTECTED",
@@ -544,7 +551,7 @@ class NativeTeraBoxResolver:
         if code in (400141, 4000023, -6):
             raise ResolverAPIError(
                 "TERABOX_AUTH_REQUIRED",
-                "TeraBox requested session verification. Configure TERABOX_NDUS_COOKIE for reliable downloads.",
+                "TeraBox requested session verification. Configure TERABOX_NDUS_COOKIE.",
                 retriable=False,
             )
         raise ResolverAPIError(
@@ -610,7 +617,6 @@ class NativeTeraBoxResolver:
                 except Exception:
                     continue
 
-        # Fallback: pick largest non-directory file if category metadata was missing
         files = [it for it in items if isinstance(it, dict) and str(it.get("isdir", "0")) != "1"]
         if files:
             files.sort(key=lambda x: int(x.get("size") or 0), reverse=True)
@@ -622,27 +628,45 @@ class NativeTeraBoxResolver:
         url: str,
         headers: dict[str, str],
         cookies: dict[str, str],
-    ) -> bool:
-        """Verifies that a candidate dlink actually serves media (200/206) and not a 403/HTML page."""
+    ) -> tuple[bool, str, bool, Optional[int]]:
+        """
+        Probes candidate URL following redirects manually (SSRF-safe).
+        Returns (ok, final_url, supports_range, total_size).
+        """
         try:
-            assert_safe_public_url(url)
             probe_headers = {**headers, "Range": "bytes=0-1023"}
             s = requests.Session()
             s.cookies.update(cookies)
-            resp = _open_safe_stream(url, headers=probe_headers, session=s, timeout=(15, 20))
+            resp, final_url = _open_safe_stream_with_final_url(
+                url, headers=probe_headers, session=s, timeout=(15, 20)
+            )
             with resp:
                 ct = (resp.headers.get("Content-Type") or "").lower()
                 ok = resp.status_code in (200, 206) and not any(bad in ct for bad in NON_MEDIA_CONTENT_TYPES)
+                supports_range = resp.status_code == 206 or "bytes" in (
+                    resp.headers.get("Accept-Ranges") or ""
+                ).lower()
+                total_size: Optional[int] = None
+                cr = resp.headers.get("Content-Range") or ""
+                if "/" in cr:
+                    tail = cr.rsplit("/", 1)[-1].strip()
+                    if tail.isdigit():
+                        total_size = int(tail)
+                elif resp.status_code == 200:
+                    cl = resp.headers.get("Content-Length") or ""
+                    if cl.isdigit():
+                        total_size = int(cl)
                 self.logger.info(
-                    "Native dlink probe -> HTTP %s | Content-Type=%s | ok=%s",
+                    "Native dlink probe -> HTTP %s | Content-Type=%s | range=%s | ok=%s",
                     resp.status_code,
                     ct or "unknown",
+                    supports_range,
                     ok,
                 )
-                return ok
+                return ok, final_url, supports_range, total_size
         except Exception as exc:
             self.logger.warning("Native dlink probe failed: %s", type(exc).__name__)
-            return False
+            return False, url, False, None
 
     def _try_share_download(
         self,
@@ -720,19 +744,13 @@ class NativeTeraBoxResolver:
             }
             stream_url = f"{base}/share/streaming?{urlencode(params)}"
             try:
-                resp = session.get(stream_url, timeout=20)
+                resp = session.get(stream_url, timeout=15)
                 text = resp.text or ""
                 if resp.status_code == 200 and "#EXTM3U" in text:
-                    self.logger.info("Native HLS stream verified (%s).", stream_type)
+                    self.logger.info("Native HLS fallback verified (%s).", stream_type)
                     return stream_url
-                self.logger.info(
-                    "Native /share/streaming (%s) -> HTTP %s | preview=%s",
-                    stream_type,
-                    resp.status_code,
-                    _safe_preview(text, 100),
-                )
-            except Exception as exc:
-                self.logger.warning("Native /share/streaming (%s) error: %s", stream_type, type(exc).__name__)
+            except Exception:
+                continue
         return None
 
     def resolve(self, share_url: str) -> ResolvedMedia:
@@ -764,7 +782,6 @@ class NativeTeraBoxResolver:
                     session.cookies.set(ck, cv)
 
             try:
-                # Step 1: Load share page to get cookies + jsToken
                 page_url = f"{base}/sharing/link?surl={surl_no_1}"
                 self.logger.info(
                     "Native TeraBox: loading share page on %s (ndus=%s).",
@@ -789,7 +806,6 @@ class NativeTeraBoxResolver:
                     len(session.cookies),
                 )
 
-                # Step 2: Query /api/shorturlinfo and /share/list
                 session.headers.update(
                     {
                         "Accept": "application/json, text/plain, */*",
@@ -800,14 +816,12 @@ class NativeTeraBoxResolver:
 
                 info_data: Optional[dict[str, Any]] = None
                 used_shorturl = surl_no_1
-                endpoints_to_try = [
-                    ("/api/shorturlinfo", surl_no_1),
+                for ep, surl_val in [
                     ("/api/shorturlinfo", code_with_1),
-                    ("/share/list", surl_no_1),
+                    ("/api/shorturlinfo", surl_no_1),
                     ("/share/list", code_with_1),
-                ]
-
-                for ep, surl_val in endpoints_to_try:
+                    ("/share/list", surl_no_1),
+                ]:
                     params = {
                         "app_id": "250528",
                         "web": "1",
@@ -822,16 +836,13 @@ class NativeTeraBoxResolver:
                     try:
                         data = resp.json()
                     except ValueError:
-                        self.logger.warning(
-                            "Native %s (%s) returned non-JSON (HTTP %s).", ep, host, resp.status_code
-                        )
                         continue
 
                     errno = data.get("errno")
                     self.logger.info(
                         "Native %s (shorturl=%s) -> HTTP %s | errno=%r | items=%d",
                         ep,
-                        "surl" if surl_val == surl_no_1 else "1+surl",
+                        "1+surl" if surl_val == code_with_1 else "surl",
                         resp.status_code,
                         errno,
                         len(data.get("list") or []) if isinstance(data.get("list"), list) else 0,
@@ -860,15 +871,10 @@ class NativeTeraBoxResolver:
                     session, base, used_shorturl, js_token, share_id, uk, info_data["list"]
                 )
                 if not target_item:
-                    raise DeletedShareError(
-                        "NO_VIDEO_IN_SHARE",
-                        "No video file was found inside this TeraBox share.",
-                    )
+                    raise DeletedShareError("NO_VIDEO_IN_SHARE", "No video file was found inside this TeraBox share.")
 
                 raw_name = str(
-                    target_item.get("server_filename")
-                    or target_item.get("filename")
-                    or "terabox_video.mp4"
+                    target_item.get("server_filename") or target_item.get("filename") or "terabox_video.mp4"
                 )
                 filename = sanitize_filename(raw_name)
                 expected_size = None
@@ -887,17 +893,29 @@ class NativeTeraBoxResolver:
                     "Referer": f"{base}/",
                 }
 
+                # Pre-check fast HLS fallback URL for large videos (in case direct dlink is throttled)
+                hls_fallback = None
+                if expected_size and expected_size >= THROTTLE_FILE_MIN_BYTES:
+                    hls_fallback = self._try_hls_streaming(
+                        session, base, js_token, share_id, uk, sign, timestamp, fs_id
+                    )
+
                 # Candidate 1: direct dlink from list response
                 dlink = target_item.get("dlink")
                 if isinstance(dlink, str) and dlink.startswith(("http://", "https://")):
-                    if self._probe_direct_url(dlink, dl_headers, cookie_dict):
+                    ok, final_url, supports_range, probed_size = self._probe_direct_url(
+                        dlink, dl_headers, cookie_dict
+                    )
+                    if ok:
                         return ResolvedMedia(
-                            download_url=dlink,
+                            download_url=final_url,
                             filename=filename,
-                            expected_size=expected_size,
+                            expected_size=probed_size or expected_size,
                             extra_headers=dl_headers,
                             cookies=cookie_dict,
                             is_hls=False,
+                            hls_fallback_url=hls_fallback,
+                            supports_range=supports_range,
                             source=f"native_dlink:{host}",
                         )
 
@@ -905,26 +923,32 @@ class NativeTeraBoxResolver:
                 dl2 = self._try_share_download(
                     session, base, js_token, share_id, uk, sign, timestamp, fs_id
                 )
-                if dl2 and self._probe_direct_url(dl2, dl_headers, cookie_dict):
-                    return ResolvedMedia(
-                        download_url=dl2,
-                        filename=filename,
-                        expected_size=expected_size,
-                        extra_headers=dl_headers,
-                        cookies=cookie_dict,
-                        is_hls=False,
-                        source=f"native_share_download:{host}",
+                if dl2:
+                    ok, final_url, supports_range, probed_size = self._probe_direct_url(
+                        dl2, dl_headers, cookie_dict
                     )
+                    if ok:
+                        return ResolvedMedia(
+                            download_url=final_url,
+                            filename=filename,
+                            expected_size=probed_size or expected_size,
+                            extra_headers=dl_headers,
+                            cookies=cookie_dict,
+                            is_hls=False,
+                            hls_fallback_url=hls_fallback,
+                            supports_range=supports_range,
+                            source=f"native_share_download:{host}",
+                        )
 
-                # Candidate 3: Official HLS /share/streaming (remuxed losslessly with FFmpeg!)
-                hls_url = self._try_hls_streaming(
+                # Candidate 3: HLS /share/streaming directly
+                hls_url = hls_fallback or self._try_hls_streaming(
                     session, base, js_token, share_id, uk, sign, timestamp, fs_id
                 )
                 if hls_url:
                     return ResolvedMedia(
                         download_url=hls_url,
                         filename=sanitize_filename(Path(filename).stem + ".mp4"),
-                        expected_size=None,  # HLS remuxed size may differ slightly from raw file size
+                        expected_size=None,
                         extra_headers=dl_headers,
                         cookies=cookie_dict,
                         is_hls=True,
@@ -933,7 +957,7 @@ class NativeTeraBoxResolver:
 
                 last_err = ResolverAPIError(
                     "TERABOX_DLINK_REJECTED",
-                    "Found video metadata on TeraBox, but direct download requires a TeraBox session cookie (TERABOX_NDUS_COOKIE).",
+                    "Found video metadata on TeraBox, but direct download requires TERABOX_NDUS_COOKIE.",
                     retriable=False,
                 )
 
@@ -959,18 +983,10 @@ class NativeTeraBoxResolver:
 
 
 # ---------------------------------------------------------------------------
-# Strategy 3 & 4: FlowVideo Resolver (Edge Worker + Direct Python Fallback)
+# Strategy 1, 3 & 4: FlowVideo + External Resolver Orchestrator
 # ---------------------------------------------------------------------------
 
 class FlowVideoResolver:
-    """
-    Resolves TeraBox share links via:
-      1. Explicit external TERABOX_RESOLVER_URL (if set)
-      2. Native TeraBox Web Share API (NativeTeraBoxResolver)
-      3. Authenticated Cloudflare Worker /internal/resolve (FlowVideo on CF Edge)
-      4. Direct Python FlowVideo session fallback
-    """
-
     BASE_URL = "https://flowvideoplayer.com"
     CSRF_META_RE = re.compile(
         r"""<meta\b[^>]*name\s*=\s*["']csrf-token["'][^>]*content\s*=\s*["']([^"']+)["']""",
@@ -1013,36 +1029,21 @@ class FlowVideoResolver:
         backup_token = secrets.token_hex(32)
 
         if os_choice == "Win":
-            platform = "Win32"
-            vendor = "Google Inc."
-            ua = BROWSER_UA
+            platform, vendor, ua = "Win32", "Google Inc.", BROWSER_UA
             webgl_vendor = "Google Inc. (NVIDIA)"
-            webgl_renderer = (
-                f"ANGLE (NVIDIA, NVIDIA GeForce RTX {30 + secrets.randbelow(20)}60 "
-                "Direct3D11 vs_5_0 ps_5_0)"
-            )
+            webgl_renderer = f"ANGLE (NVIDIA, NVIDIA GeForce RTX {30 + secrets.randbelow(20)}60 Direct3D11 vs_5_0 ps_5_0)"
             touch = secrets.randbelow(2) * 10
         elif os_choice == "Mac":
-            platform = "MacIntel"
-            vendor = "Apple Computer, Inc."
-            ua = (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
-            )
+            platform, vendor = "MacIntel", "Apple Computer, Inc."
+            ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
             webgl_vendor = "Apple Inc."
             webgl_renderer = f"ANGLE (Apple, Apple M{1 + secrets.randbelow(3)}, OpenGL ES 3.0)"
             touch = 0
         else:
-            platform = "Linux armv81"
-            vendor = "Google Inc."
-            ua = (
-                "Mozilla/5.0 (Linux; Android 10; K) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36"
-            )
+            platform, vendor = "Linux armv81", "Google Inc."
+            ua = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36"
             webgl_vendor = "Google Inc. (Qualcomm)"
-            webgl_renderer = (
-                f"ANGLE (Qualcomm, Adreno (TM) {610 + secrets.randbelow(130)}, OpenGL ES 3.2)"
-            )
+            webgl_renderer = f"ANGLE (Qualcomm, Adreno (TM) {610 + secrets.randbelow(130)}, OpenGL ES 3.2)"
             touch = 1 + secrets.randbelow(10)
 
         return {
@@ -1091,73 +1092,22 @@ class FlowVideoResolver:
         self.session.headers.update(self._build_headers(self.fingerprint))
 
     def _init_session(self) -> None:
-        try:
-            home_resp = self.session.get(f"{self.BASE_URL}/", timeout=self.timeout)
-        except requests.Timeout as exc:
-            raise ResolverTimeoutError(
-                "RESOLVER_TIMEOUT",
-                "The TeraBox resolver timed out. Please try again shortly.",
-                retriable=True,
-            ) from exc
-        except requests.RequestException as exc:
-            raise ResolverAPIError(
-                "RESOLVER_NETWORK",
-                "Could not reach the TeraBox resolver service.",
-                retriable=True,
-            ) from exc
-
-        self.logger.info("FlowVideo GET / -> HTTP %s", home_resp.status_code)
+        home_resp = self.session.get(f"{self.BASE_URL}/", timeout=self.timeout)
         if home_resp.status_code >= 400:
-            raise ResolverAPIError(
-                "RESOLVER_HTTP",
-                f"Resolver initialization failed (HTTP {home_resp.status_code}).",
-                retriable=home_resp.status_code >= 500,
-            )
-
-        self.csrf_token = self.extract_csrf(home_resp.text)
+            raise ResolverAPIError("RESOLVER_HTTP", f"Resolver init failed (HTTP {home_resp.status_code}).")
+        self.csrf_token = self.extract_csrf(home_resp.text) or unquote(
+            self.session.cookies.get("XSRF-TOKEN") or ""
+        )
         if not self.csrf_token:
-            xsrf_cookie = self.session.cookies.get("XSRF-TOKEN")
-            if xsrf_cookie:
-                self.csrf_token = unquote(xsrf_cookie)
-
-        if not self.csrf_token:
-            raise ResolverAPIError(
-                "RESOLVER_CSRF_MISSING",
-                "Resolver session could not be initialized (missing CSRF token).",
-                retriable=True,
-            )
-
-        init_headers = {
-            "x-csrf-token": self.csrf_token,
-            "x-requested-with": "XMLHttpRequest",
-        }
-        try:
-            init_resp = self.session.post(
-                f"{self.BASE_URL}/device/init",
-                json=self.fingerprint,
-                headers=init_headers,
-                timeout=self.timeout,
-            )
-        except requests.Timeout as exc:
-            raise ResolverTimeoutError(
-                "RESOLVER_TIMEOUT",
-                "The TeraBox resolver timed out during session setup.",
-                retriable=True,
-            ) from exc
-        except requests.RequestException as exc:
-            raise ResolverAPIError(
-                "RESOLVER_NETWORK",
-                "Network error while initializing TeraBox resolver.",
-                retriable=True,
-            ) from exc
-
-        self.logger.info("FlowVideo POST /device/init -> HTTP %s", init_resp.status_code)
+            raise ResolverAPIError("RESOLVER_CSRF_MISSING", "Missing CSRF token.")
+        init_resp = self.session.post(
+            f"{self.BASE_URL}/device/init",
+            json=self.fingerprint,
+            headers={"x-csrf-token": self.csrf_token, "x-requested-with": "XMLHttpRequest"},
+            timeout=self.timeout,
+        )
         if init_resp.status_code >= 400:
-            raise ResolverAPIError(
-                "RESOLVER_INIT_FAILED",
-                f"Resolver device initialization failed (HTTP {init_resp.status_code}).",
-                retriable=init_resp.status_code >= 500,
-            )
+            raise ResolverAPIError("RESOLVER_INIT_FAILED", f"Device init failed (HTTP {init_resp.status_code}).")
 
     def _query_worker_edge(self, target: str) -> Optional[Any]:
         if not (self.worker_resolve_url and self.worker_auth_secret):
@@ -1174,107 +1124,44 @@ class FlowVideoResolver:
                 },
                 timeout=self.timeout,
             )
-        except requests.RequestException as exc:
-            self.logger.warning("Worker edge resolver unreachable (%s).", type(exc).__name__)
+        except requests.RequestException:
             return None
-
         if resp.status_code == 404:
-            self.logger.info("Worker /internal/resolve not deployed (HTTP 404).")
             return None
-
-        self.logger.info("Worker /internal/resolve -> HTTP %s", resp.status_code)
         try:
             payload = resp.json()
         except ValueError:
-            self.logger.warning("Worker /internal/resolve non-JSON: %s", _safe_preview(resp.text))
             return None
-
         if isinstance(payload, dict) and payload.get("ok") is True and "data" in payload:
             return payload["data"]
-
-        err_msg = str(payload.get("error") or payload.get("message") or "") if isinstance(payload, dict) else ""
-        self.logger.warning(
-            "Worker /internal/resolve error HTTP %s: %s", resp.status_code, _safe_preview(err_msg)
-        )
         if resp.status_code >= 400:
-            self._classify_error_message(err_msg, resp.status_code)
+            msg = str(payload.get("error") or payload.get("message") or "") if isinstance(payload, dict) else ""
+            self._classify_error_message(msg, resp.status_code)
         return payload
 
     def query_raw(self, share_url: str, *, use_direct: bool = False) -> Any:
         target = share_url.strip()
-        if target and not target.startswith(("http://", "https://")):
-            target = f"https://www.terabox.app/wap/share/filelist?surl={target}"
-
         if self.external_resolver_url and not use_direct:
             assert_safe_public_url(self.external_resolver_url)
-            try:
-                resp = requests.post(
-                    self.external_resolver_url,
-                    json={"url": target},
-                    timeout=self.timeout,
-                    headers={"Accept": "application/json", "Content-Type": "application/json"},
-                )
-            except requests.Timeout as exc:
-                raise ResolverTimeoutError(
-                    "RESOLVER_TIMEOUT",
-                    "The TeraBox resolver endpoint timed out.",
-                    retriable=True,
-                ) from exc
-            except requests.RequestException as exc:
-                raise ResolverAPIError(
-                    "RESOLVER_NETWORK",
-                    "Could not reach the configured TeraBox resolver endpoint.",
-                    retriable=True,
-                ) from exc
-            self.logger.info("External resolver -> HTTP %s", resp.status_code)
+            resp = requests.post(
+                self.external_resolver_url,
+                json={"url": target},
+                timeout=self.timeout,
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+            )
         else:
             if not self.csrf_token:
                 self._init_session()
-            try:
-                resp = self.session.post(
-                    f"{self.BASE_URL}/telegram/bot/search/video",
-                    json={"url": target},
-                    headers={
-                        "x-csrf-token": self.csrf_token,
-                        "x-requested-with": "XMLHttpRequest",
-                    },
-                    timeout=self.timeout,
-                )
-            except requests.Timeout as exc:
-                raise ResolverTimeoutError(
-                    "RESOLVER_TIMEOUT",
-                    "The TeraBox resolver timed out while looking up this link.",
-                    retriable=True,
-                ) from exc
-            except requests.RequestException as exc:
-                raise ResolverAPIError(
-                    "RESOLVER_NETWORK",
-                    "Network error while querying the TeraBox resolver.",
-                    retriable=True,
-                ) from exc
-            self.logger.info("FlowVideo POST /telegram/bot/search/video -> HTTP %s", resp.status_code)
-
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            self.logger.warning(
-                "Resolver non-JSON response (HTTP %s): %s", resp.status_code, _safe_preview(resp.text)
+            resp = self.session.post(
+                f"{self.BASE_URL}/telegram/bot/search/video",
+                json={"url": target},
+                headers={"x-csrf-token": self.csrf_token, "x-requested-with": "XMLHttpRequest"},
+                timeout=self.timeout,
             )
-            raise ResolverAPIError(
-                "RESOLVER_NON_JSON",
-                "TeraBox resolver returned an invalid response.",
-                retriable=resp.status_code >= 500,
-            ) from exc
-
+        payload = resp.json()
         if resp.status_code >= 400:
-            msg = ""
-            if isinstance(payload, dict):
-                msg = f"{payload.get('error') or ''} {payload.get('message') or ''}".strip()
-            self.logger.warning(
-                "Resolver HTTP %s | message=%s", resp.status_code, _safe_preview(msg or resp.text)
-            )
+            msg = str(payload.get("message") or payload.get("error") or "") if isinstance(payload, dict) else ""
             self._classify_error_message(msg, resp.status_code)
-
         return payload
 
     @staticmethod
@@ -1289,159 +1176,61 @@ class FlowVideoResolver:
     def _classify_error_message(message: str, status_code: int = 200) -> None:
         lower = (message or "").lower()
         if any(k in lower for k in ("password", "passcode", "extract code", "pwd")):
-            raise PasswordProtectedShareError(
-                "PASSWORD_PROTECTED",
-                "This TeraBox link is password-protected and cannot be downloaded automatically.",
-            )
+            raise PasswordProtectedShareError("PASSWORD_PROTECTED", "This TeraBox link is password-protected.")
         if any(k in lower for k in ("private", "unauthorized", "permission", "access denied")):
-            raise PrivateShareError(
-                "PRIVATE_SHARE",
-                "This TeraBox link is private or restricted.",
-            )
+            raise PrivateShareError("PRIVATE_SHARE", "This TeraBox link is private or restricted.")
         if any(k in lower for k in ("deleted", "removed", "not found", "does not exist", "no file")):
-            raise DeletedShareError(
-                "DELETED_SHARE",
-                "This TeraBox share appears to have been deleted or contains no accessible video.",
-            )
+            raise DeletedShareError("DELETED_SHARE", "This TeraBox share has been deleted or has no video.")
         if any(k in lower for k in ("expired", "share expired")):
-            raise ExpiredShareError(
-                "EXPIRED_SHARE",
-                "This TeraBox share link has expired.",
-            )
-        if status_code == 429 or "rate limit" in lower or "too many" in lower:
-            raise ResolverAPIError(
-                "RESOLVER_RATE_LIMITED",
-                "The TeraBox resolver is rate-limiting requests right now. Please try again in a minute.",
-                retriable=True,
-            )
-        if status_code == 403 or "forbidden" in lower or "cloudflare" in lower or "captcha" in lower:
-            raise ResolverAPIError(
-                "RESOLVER_BLOCKED",
-                "The TeraBox resolver temporarily blocked this server request. Please try again shortly.",
-                retriable=True,
-            )
+            raise ExpiredShareError("EXPIRED_SHARE", "This TeraBox share link has expired.")
         if status_code >= 500:
-            raise ResolverAPIError(
-                "RESOLVER_SERVER_ERROR",
-                "The TeraBox resolver is temporarily unavailable. Please try again later.",
-                retriable=True,
-            )
+            raise ResolverAPIError("RESOLVER_SERVER_ERROR", "Resolver temporarily unavailable.", retriable=True)
         if status_code >= 400:
-            raise ResolverAPIError(
-                "RESOLVER_CLIENT_ERROR",
-                "Could not resolve this TeraBox link. Please verify the URL is public and valid.",
-                retriable=False,
-            )
+            raise ResolverAPIError("RESOLVER_CLIENT_ERROR", "Could not resolve this TeraBox link.")
 
     def parse_response(self, payload: Any) -> ResolvedMedia:
-        """
-        Inspects external/FlowVideo JSON defensively without fabricating fields.
-        Logs code, error, and message separately on failure.
-        """
         if not isinstance(payload, dict):
-            raise ResolverSchemaError(
-                "RESOLVER_UNEXPECTED_SCHEMA",
-                "TeraBox resolver returned an unrecognized format.",
-            )
-
+            raise ResolverSchemaError("RESOLVER_UNEXPECTED_SCHEMA", "Resolver returned unrecognized format.")
         ok_flag = payload.get("ok")
         status_flag = payload.get("status")
         success_flag = payload.get("success")
-        raw_code = payload.get("code")
         raw_error = payload.get("error")
         raw_message = payload.get("message") or payload.get("msg") or ""
-        combined_msg = " | ".join(
-            part
-            for part in (
-                str(raw_error).strip() if self._is_truthy_error(raw_error) else "",
-                str(raw_message).strip(),
-            )
-            if part
+        combined = " | ".join(
+            p for p in (str(raw_error).strip() if self._is_truthy_error(raw_error) else "", str(raw_message).strip()) if p
         )
-
-        status_failed = (
+        if (
             ok_flag is False
             or status_flag is False
             or success_flag is False
             or (isinstance(status_flag, str) and status_flag.lower() in {"error", "fail", "failed", "false"})
             or self._is_truthy_error(raw_error)
-        )
+        ):
+            self._classify_error_message(combined, status_code=400)
 
-        if status_failed:
-            top_keys = sorted(str(k) for k in payload.keys())[:15]
-            self.logger.warning(
-                "FlowVideo failure payload | keys=%s | code=%r | error=%r | message=%s",
-                top_keys,
-                raw_code,
-                raw_error,
-                _safe_preview(str(raw_message)),
-            )
-            self._classify_error_message(combined_msg, status_code=400)
-
-        candidates = self._collect_media_objects(payload)
-        for item in candidates:
+        for item in self._collect_media_objects(payload):
             media = self._extract_from_item(item)
             if media is not None:
                 return media
 
-        if combined_msg:
-            self.logger.warning("Resolver payload had no media URL | msg=%s", _safe_preview(combined_msg))
-            self._classify_error_message(combined_msg, status_code=200)
-
-        top_keys = sorted(str(k) for k in payload.keys())[:15]
-        self.logger.error("Unrecognized resolver schema. Top-level keys: %s", top_keys)
-        raise ResolverSchemaError(
-            "RESOLVER_NO_MEDIA_URL",
-            "No downloadable video URL was returned for this TeraBox share.",
-        )
+        raise ResolverSchemaError("RESOLVER_NO_MEDIA_URL", "No downloadable video URL returned.")
 
     def _collect_media_objects(
-        self,
-        node: Any,
-        depth: int = 0,
-        inherited: Optional[dict[str, Any]] = None,
+        self, node: Any, depth: int = 0, inherited: Optional[dict[str, Any]] = None
     ) -> list[dict[str, Any]]:
         if depth > 6:
             return []
         found: list[dict[str, Any]] = []
-        meta_keys = (
-            "filename",
-            "file_name",
-            "server_filename",
-            "title",
-            "name",
-            "size_bytes",
-            "file_size",
-            "size",
-            "thumbnail",
-            "thumb",
-            "thumbnail_url",
-            "poster",
-        )
+        meta_keys = ("filename", "file_name", "server_filename", "title", "name", "size_bytes", "file_size", "size")
         if isinstance(node, dict):
             merged = dict(inherited or {})
             merged.update(node)
             found.append(merged)
-            next_inherited = {k: merged[k] for k in meta_keys if k in merged and merged[k] is not None}
-            for key in (
-                "data",
-                "result",
-                "video",
-                "videos",
-                "file",
-                "files",
-                "file_list",
-                "video_list",
-                "list",
-                "items",
-                "medias",
-                "media",
-                "links",
-                "download",
-            ):
+            next_inh = {k: merged[k] for k in meta_keys if k in merged and merged[k] is not None}
+            for key in ("data", "result", "video", "videos", "file", "files", "list", "items", "medias", "links"):
                 child = node.get(key)
                 if isinstance(child, (dict, list)):
-                    found.extend(self._collect_media_objects(child, depth + 1, next_inherited))
+                    found.extend(self._collect_media_objects(child, depth + 1, next_inh))
         elif isinstance(node, list):
             for elem in node[:20]:
                 if isinstance(elem, (dict, list)):
@@ -1450,40 +1239,16 @@ class FlowVideoResolver:
 
     def _extract_from_item(self, item: dict[str, Any]) -> Optional[ResolvedMedia]:
         url_keys = (
-            "download_url",
-            "downloadUrl",
-            "direct_link",
-            "directLink",
-            "fast_download_link",
-            "fastDownloadLink",
-            "fast_link",
-            "fastLink",
-            "dlink",
-            "download_link",
-            "downloadLink",
-            "proxy_url",
-            "proxyUrl",
-            "video_url",
-            "videoUrl",
-            "play_url",
-            "playUrl",
-            "stream_url",
-            "streamUrl",
-            "streaming_url",
-            "m3u8",
-            "hd",
-            "sd",
-            "url",
-            "link",
+            "download_url", "downloadUrl", "direct_link", "directLink", "fast_download_link",
+            "fastDownloadLink", "dlink", "download_link", "proxy_url", "video_url", "play_url",
+            "stream_url", "m3u8", "hd", "sd", "url", "link",
         )
         download_url = ""
         for key in url_keys:
             val = item.get(key)
             if isinstance(val, str) and val.startswith(("http://", "https://")):
                 parsed = urlparse(val)
-                if is_allowed_terabox_host(parsed.hostname or "") and (
-                    "/s/" in parsed.path or "surl=" in parsed.query
-                ):
+                if is_allowed_terabox_host(parsed.hostname or "") and ("/s/" in parsed.path or "surl=" in parsed.query):
                     continue
                 if key in ("url", "link") and any(
                     parsed.path.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")
@@ -1491,48 +1256,29 @@ class FlowVideoResolver:
                     continue
                 download_url = val
                 break
-
         if not download_url:
             return None
 
         raw_name = (
-            item.get("filename")
-            or item.get("file_name")
-            or item.get("server_filename")
-            or item.get("title")
-            or item.get("name")
-            or "terabox_video.mp4"
+            item.get("filename") or item.get("file_name") or item.get("server_filename") or item.get("title") or "terabox_video.mp4"
         )
         filename = sanitize_filename(str(raw_name))
-        expected_size = self._parse_size(
-            item.get("size_bytes") or item.get("file_size") or item.get("size")
-        )
+        raw_sz = item.get("size_bytes") or item.get("file_size") or item.get("size")
+        expected_size = int(raw_sz) if (isinstance(raw_sz, int) and raw_sz > 0) or (isinstance(raw_sz, str) and raw_sz.isdigit() and int(raw_sz) > 0) else None
         is_hls = ".m3u8" in urlparse(download_url).path.lower() or "m3u8" in download_url.lower()
-
         return ResolvedMedia(
             download_url=download_url,
             filename=filename,
             expected_size=None if is_hls else expected_size,
             extra_headers={"User-Agent": BROWSER_UA, "Accept": "*/*"},
-            cookies={},
             is_hls=is_hls,
             source="flowvideo_or_external",
         )
-
-    @staticmethod
-    def _parse_size(raw: Any) -> Optional[int]:
-        if isinstance(raw, int) and raw > 0:
-            return raw
-        if isinstance(raw, str) and raw.strip().isdigit():
-            val = int(raw.strip())
-            return val if val > 0 else None
-        return None
 
     def resolve(self, share_url: str) -> ResolvedMedia:
         candidates = build_candidate_share_urls(share_url)
         last_error: Optional[Exception] = None
 
-        # Strategy 1: Custom external resolver URL (if explicitly configured)
         if self.external_resolver_url:
             for idx, cand in enumerate(candidates[:3]):
                 try:
@@ -1543,10 +1289,9 @@ class FlowVideoResolver:
                     return media
                 except (PasswordProtectedShareError, PrivateShareError, DeletedShareError, ExpiredShareError):
                     raise
-                except JobError as exc:
-                    last_error = exc
+                except Exception as exc:
+                    last_error = exc if isinstance(exc, JobError) else ResolverAPIError("EXT_ERR", str(exc))
 
-        # Strategy 2: Native TeraBox Web Share API (primary practical engine!)
         try:
             self.logger.info("Strategy 2: Resolving via Native TeraBox Web API.")
             native = NativeTeraBoxResolver(
@@ -1564,11 +1309,9 @@ class FlowVideoResolver:
             last_error = exc
             self.logger.warning("Strategy 2 (Native TeraBox) failed [%s]: %s", exc.code, exc.user_message)
 
-        # Strategy 3: FlowVideo via Cloudflare Worker Edge (/internal/resolve)
         if self.worker_resolve_url and self.worker_auth_secret:
             for idx, cand in enumerate(candidates[:3]):
                 try:
-                    self.logger.info("Strategy 3 (FlowVideo Edge) format %d/3.", idx + 1)
                     payload = self._query_worker_edge(cand)
                     if payload is None:
                         break
@@ -1577,41 +1320,36 @@ class FlowVideoResolver:
                     return media
                 except (PasswordProtectedShareError, PrivateShareError, DeletedShareError, ExpiredShareError):
                     raise
-                except JobError as exc:
-                    last_error = exc
-                    self.logger.warning("Strategy 3 format %d failed [%s].", idx + 1, exc.code)
+                except Exception as exc:
+                    last_error = exc if isinstance(exc, JobError) else ResolverAPIError("EDGE_ERR", str(exc))
 
-        # Strategy 4: FlowVideo Direct Python fallback
         for idx, cand in enumerate(candidates[:2]):
             try:
                 if idx > 0:
                     self._reset_session()
-                self.logger.info("Strategy 4 (FlowVideo Direct) format %d/2.", idx + 1)
                 payload = self.query_raw(cand, use_direct=True)
                 media = self.parse_response(payload)
                 assert_safe_public_url(media.download_url)
                 return media
             except (PasswordProtectedShareError, PrivateShareError, DeletedShareError, ExpiredShareError):
                 raise
-            except JobError as exc:
-                last_error = exc
-                self.logger.warning("Strategy 4 format %d failed [%s].", idx + 1, exc.code)
+            except Exception as exc:
+                last_error = exc if isinstance(exc, JobError) else ResolverAPIError("FV_ERR", str(exc))
 
         assert last_error is not None
         raise last_error
 
 
 # ---------------------------------------------------------------------------
-# Disk-Backed Streaming Downloader + Safe HLS FFmpeg Remux + FFprobe Verifier
+# Turbo Download Engines (aria2c 16x + Python Range 8x + Parallel HLS 12x)
 # ---------------------------------------------------------------------------
 
-def _open_safe_stream(
+def _open_safe_stream_with_final_url(
     url: str,
     headers: dict[str, str],
     session: Optional[requests.Session] = None,
     timeout: tuple[int, int] = (HTTP_TIMEOUT_SECONDS, DOWNLOAD_READ_TIMEOUT_SECONDS),
-) -> requests.Response:
-    """Follows redirects manually so every single hop is SSRF-validated."""
+) -> tuple[requests.Response, str]:
     client = session or requests.Session()
     current_url = url
     for _ in range(MAX_REDIRECT_HOPS + 1):
@@ -1630,127 +1368,536 @@ def _open_safe_stream(
                 raise DownloadError("BROKEN_REDIRECT", "Media server returned an invalid redirect.")
             current_url = urljoin(current_url, location)
             continue
-        return resp
+        return resp, current_url
     raise DownloadError("TOO_MANY_REDIRECTS", "Media download exceeded maximum redirect limit.")
 
 
-def _download_hls_to_mp4(
+def _open_safe_stream(
+    url: str,
+    headers: dict[str, str],
+    session: Optional[requests.Session] = None,
+    timeout: tuple[int, int] = (HTTP_TIMEOUT_SECONDS, DOWNLOAD_READ_TIMEOUT_SECONDS),
+) -> requests.Response:
+    resp, _ = _open_safe_stream_with_final_url(url, headers=headers, session=session, timeout=timeout)
+    return resp
+
+
+def _parse_size_token(token: str) -> int:
+    m = re.match(r"^([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)?$", token.strip(), re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = (m.group(2) or "B").lower()
+    mult = {
+        "b": 1,
+        "kib": 1024,
+        "kb": 1000,
+        "mib": 1024 ** 2,
+        "mb": 1000 ** 2,
+        "gib": 1024 ** 3,
+        "gb": 1000 ** 3,
+    }.get(unit, 1)
+    return int(val * mult)
+
+
+ARIA2_PROGRESS_RE = re.compile(
+    r"([0-9.]+(?:B|KiB|MiB|GiB|KB|MB|GB))/([0-9.]+(?:B|KiB|MiB|GiB|KB|MB|GB))\((\d+)%\).*?DL:([0-9.]+(?:B|KiB|MiB|GiB|KB|MB|GB))",
+    re.IGNORECASE,
+)
+
+
+def _download_with_aria2c(
     media: ResolvedMedia,
     dest_path: Path,
     max_upload_bytes: int,
+    progress_cb: Optional[Callable[[int, int, Optional[int], float], None]],
     logger: logging.Logger,
 ) -> tuple[int, str]:
-    """Downloads and losslessly remuxes a verified HLS (.m3u8) stream into MP4 via FFmpeg."""
+    """
+    Downloads the verified direct URL using aria2c with 16 parallel connections.
+    Monitors live speed and raises ThrottledDownloadError if TeraBox severely throttles
+    a large video while an HLS fallback stream is available.
+    """
     assert_safe_public_url(media.download_url)
-
-    # Fetch playlist first to validate it is genuine HLS and SSRF-check listed URLs
-    dl_session = requests.Session()
-    dl_session.cookies.update(media.cookies)
-    resp = _open_safe_stream(media.download_url, headers=media.extra_headers, session=dl_session)
-    with resp:
-        if resp.status_code >= 400:
-            raise DownloadError("HLS_HTTP_ERROR", f"HLS stream returned HTTP {resp.status_code}.", retriable=True)
-        playlist_text = resp.text or ""
-
-    if "#EXTM3U" not in playlist_text:
-        raise DownloadError("HLS_INVALID_PLAYLIST", "Stream URL did not return a valid HLS playlist.")
-
-    # SSRF-validate external URLs inside playlist (sample up to first 25 URL lines)
-    checked = 0
-    for line in playlist_text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        abs_seg = urljoin(media.download_url, line)
-        assert_safe_public_url(abs_seg)
-        checked += 1
-        if checked >= 25:
-            break
-
-    header_lines: list[str] = []
+    cookie_str = "; ".join(f"{k}={v}" for k, v in media.cookies.items())
+    cmd = [
+        "aria2c",
+        f"--max-connection-per-server={ARIA2_CONNECTIONS}",
+        f"--split={ARIA2_CONNECTIONS}",
+        "--min-split-size=1M",
+        "--file-allocation=none",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--max-tries=5",
+        "--retry-wait=3",
+        "--timeout=45",
+        "--connect-timeout=25",
+        "--summary-interval=5",
+        "--console-log-level=notice",
+        f"--user-agent={media.extra_headers.get('User-Agent', BROWSER_UA)}",
+        f"--dir={dest_path.parent}",
+        f"--out={dest_path.name}",
+    ]
     for k, v in media.extra_headers.items():
         if k.lower() != "user-agent":
-            header_lines.append(f"{k}: {v}")
-    if media.cookies:
-        cookie_str = "; ".join(f"{k}={v}" for k, v in media.cookies.items())
-        header_lines.append(f"Cookie: {cookie_str}")
+            cmd.append(f"--header={k}: {v}")
+    if cookie_str:
+        cmd.append(f"--header=Cookie: {cookie_str}")
+    cmd.append(media.download_url)
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-protocol_whitelist",
-        "file,http,https,tcp,tls,crypto",
-        "-user_agent",
-        media.extra_headers.get("User-Agent", BROWSER_UA),
+    logger.info("Starting turbo aria2c download (%d connections) -> %s", ARIA2_CONNECTIONS, dest_path.name)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    start_ts = time.monotonic()
+    last_cb_ts = 0.0
+    last_bytes = 0
+    total_bytes = media.expected_size or 0
+    slow_since: Optional[float] = None
+    throttled = False
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = ARIA2_PROGRESS_RE.search(line)
+            if not m:
+                continue
+
+            done_b = _parse_size_token(m.group(1))
+            tot_b = _parse_size_token(m.group(2)) or total_bytes
+            pct = int(m.group(3))
+            dl_bps = _parse_size_token(m.group(4))
+            last_bytes = done_b
+            if tot_b > 0:
+                total_bytes = tot_b
+
+            if total_bytes > max_upload_bytes or done_b > max_upload_bytes:
+                proc.kill()
+                limit_mb = max_upload_bytes // (1024 * 1024)
+                raise FileTooLargeError(
+                    "FILE_TOO_LARGE",
+                    f"This video exceeds Telegram's {limit_mb} MB upload limit.",
+                )
+
+            speed_mbps = dl_bps / (1024 * 1024)
+            now = time.monotonic()
+            elapsed = now - start_ts
+
+            logger.info(
+                "Turbo aria2c: %d%% (%.1f / %.1f MB) @ %.2f MB/s",
+                pct,
+                done_b / (1024 * 1024),
+                total_bytes / (1024 * 1024) if total_bytes else 0.0,
+                speed_mbps,
+            )
+
+            if progress_cb and (now - last_cb_ts >= 6.0):
+                progress_cb(done_b, total_bytes, pct, speed_mbps)
+                last_cb_ts = now
+
+            # Smart throttle watchdog: if large video + HLS available + sustained slow speed -> switch!
+            if (
+                media.hls_fallback_url
+                and total_bytes >= THROTTLE_FILE_MIN_BYTES
+                and elapsed >= 15.0
+                and pct < 50
+            ):
+                avg_bps = done_b / max(elapsed, 1.0)
+                if max(dl_bps, avg_bps) < THROTTLE_MIN_SPEED_BPS:
+                    if slow_since is None:
+                        slow_since = now
+                    elif now - slow_since >= THROTTLE_CHECK_AFTER_SEC:
+                        logger.warning(
+                            "Direct dlink is heavily throttled (%.2f MB/s after %.0fs). Switching to fast Parallel HLS stream!",
+                            speed_mbps,
+                            elapsed,
+                        )
+                        throttled = True
+                        proc.kill()
+                        break
+                else:
+                    slow_since = None
+
+        rc = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        aria_ctrl = Path(str(dest_path) + ".aria2")
+        if aria_ctrl.exists():
+            aria_ctrl.unlink(missing_ok=True)
+
+    if throttled:
+        if dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        raise ThrottledDownloadError("THROTTLED_DLINK", "Direct link throttled; switching to HLS.")
+
+    if rc != 0 or not dest_path.exists():
+        raise DownloadError("ARIA2_FAILED", f"aria2c exited with status {rc}.", retriable=True)
+
+    actual_size = dest_path.stat().st_size
+    if actual_size < MIN_VALID_VIDEO_BYTES:
+        raise DownloadError("EMPTY_OR_TINY_FILE", "Downloaded file was empty.", retriable=True)
+    if media.expected_size and actual_size != media.expected_size:
+        raise DownloadError("PARTIAL_DOWNLOAD", "Downloaded file size did not match expected size.", retriable=True)
+
+    logger.info(
+        "aria2c download completed: %.1f MB in %.1fs (avg %.2f MB/s).",
+        actual_size / (1024 * 1024),
+        max(time.monotonic() - start_ts, 0.1),
+        (actual_size / (1024 * 1024)) / max(time.monotonic() - start_ts, 0.1),
+    )
+    return actual_size, _sha256_file(dest_path)
+
+
+def _download_with_python_range(
+    media: ResolvedMedia,
+    dest_path: Path,
+    total_size: int,
+    progress_cb: Optional[Callable[[int, int, Optional[int], float], None]],
+    logger: logging.Logger,
+) -> tuple[int, str]:
+    """8-thread Python HTTP Range parallel downloader fallback if aria2c is unavailable."""
+    num_workers = min(PYTHON_RANGE_WORKERS, max(2, total_size // (4 * 1024 * 1024)))
+    part_size = math.ceil(total_size / num_workers)
+    ranges = [
+        (i, i * part_size, min(total_size - 1, (i + 1) * part_size - 1))
+        for i in range(num_workers)
+        if i * part_size < total_size
     ]
-    if header_lines:
-        cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
 
-    cmd.extend(
-        [
+    # Pre-allocate destination file
+    with dest_path.open("wb") as fh:
+        fh.truncate(total_size)
+
+    lock = threading.Lock()
+    bytes_done = 0
+    start_ts = time.monotonic()
+    last_log_ts = 0.0
+    last_cb_ts = 0.0
+    abort_event = threading.Event()
+    throttled_flag = [False]
+
+    def _worker(part_idx: int, start_b: int, end_b: int) -> None:
+        nonlocal bytes_done, last_log_ts, last_cb_ts
+        cur = start_b
+        s = requests.Session()
+        s.cookies.update(media.cookies)
+        for attempt in range(3):
+            if abort_event.is_set() or cur > end_b:
+                return
+            try:
+                hdrs = {**media.extra_headers, "Range": f"bytes={cur}-{end_b}"}
+                resp = _open_safe_stream(media.download_url, headers=hdrs, session=s)
+                with resp:
+                    if resp.status_code not in (200, 206):
+                        raise DownloadError("RANGE_HTTP", f"HTTP {resp.status_code}", retriable=True)
+                    with dest_path.open("r+b") as fh:
+                        fh.seek(cur)
+                        for chunk in resp.iter_content(chunk_size=256 * 1024):
+                            if abort_event.is_set():
+                                return
+                            if not chunk:
+                                continue
+                            remaining = end_b - cur + 1
+                            if len(chunk) > remaining:
+                                chunk = chunk[:remaining]
+                            fh.write(chunk)
+                            cur += len(chunk)
+                            with lock:
+                                bytes_done += len(chunk)
+                                now = time.monotonic()
+                                elapsed = max(now - start_ts, 0.1)
+                                speed_bps = bytes_done / elapsed
+                                speed_mbps = speed_bps / (1024 * 1024)
+                                pct = min(100, int((bytes_done * 100) / total_size))
+                                if now - last_log_ts >= 5.0:
+                                    logger.info(
+                                        "Parallel download: %d%% (%.1f / %.1f MB) @ %.2f MB/s",
+                                        pct,
+                                        bytes_done / (1024 * 1024),
+                                        total_size / (1024 * 1024),
+                                        speed_mbps,
+                                    )
+                                    last_log_ts = now
+                                if progress_cb and (now - last_cb_ts >= 6.0):
+                                    progress_cb(bytes_done, total_size, pct, speed_mbps)
+                                    last_cb_ts = now
+                                if (
+                                    media.hls_fallback_url
+                                    and total_size >= THROTTLE_FILE_MIN_BYTES
+                                    and elapsed >= THROTTLE_CHECK_AFTER_SEC
+                                    and pct < 50
+                                    and speed_bps < THROTTLE_MIN_SPEED_BPS
+                                ):
+                                    throttled_flag[0] = True
+                                    abort_event.set()
+                                    return
+                            if cur > end_b:
+                                return
+            except Exception:
+                if attempt == 2:
+                    abort_event.set()
+                    raise
+                time.sleep(2)
+
+    logger.info("Starting Python %d-thread parallel Range download -> %s", len(ranges), dest_path.name)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        futs = [pool.submit(_worker, idx, s_b, e_b) for idx, s_b, e_b in ranges]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    if throttled_flag[0]:
+        dest_path.unlink(missing_ok=True)
+        raise ThrottledDownloadError("THROTTLED_DLINK", "Direct link throttled; switching to HLS.")
+
+    actual_size = dest_path.stat().st_size
+    if actual_size != total_size:
+        raise DownloadError("PARTIAL_DOWNLOAD", "Parallel download ended incomplete.", retriable=True)
+    return actual_size, _sha256_file(dest_path)
+
+
+def _download_hls_parallel_to_mp4(
+    media: ResolvedMedia,
+    dest_path: Path,
+    max_upload_bytes: int,
+    progress_cb: Optional[Callable[[int, int, Optional[int], float], None]],
+    logger: logging.Logger,
+) -> tuple[int, str]:
+    """
+    High-speed Parallel HLS Downloader:
+    Fetches M3U8 playlist, resolves nested master playlists if needed, downloads all .ts segments
+    concurrently (12 workers) with live progress, then losslessly remuxes with FFmpeg (-c copy).
+    """
+    assert_safe_public_url(media.download_url)
+    dl_session = requests.Session()
+    dl_session.cookies.update(media.cookies)
+
+    def _fetch_m3u8(m3u8_url: str) -> tuple[str, str]:
+        resp, final_u = _open_safe_stream_with_final_url(
+            m3u8_url, headers=media.extra_headers, session=dl_session
+        )
+        with resp:
+            if resp.status_code >= 400:
+                raise DownloadError("HLS_HTTP_ERROR", f"HLS returned HTTP {resp.status_code}.", retriable=True)
+            txt = resp.text or ""
+        if "#EXTM3U" not in txt:
+            raise DownloadError("HLS_INVALID_PLAYLIST", "Stream did not return a valid HLS playlist.")
+        return txt, final_u
+
+    playlist_text, playlist_url = _fetch_m3u8(media.download_url)
+
+    # Handle master playlist (pick highest-bandwidth variant)
+    if "#EXT-X-STREAM-INF" in playlist_text:
+        variants: list[tuple[int, str]] = []
+        lines = [l.strip() for l in playlist_text.splitlines() if l.strip()]
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines) and not lines[i + 1].startswith("#"):
+                bw_m = re.search(r"BANDWIDTH=(\d+)", line)
+                bw = int(bw_m.group(1)) if bw_m else 0
+                variants.append((bw, urljoin(playlist_url, lines[i + 1])))
+        if variants:
+            variants.sort(key=lambda x: x[0], reverse=True)
+            playlist_text, playlist_url = _fetch_m3u8(variants[0][1])
+
+    # If encrypted HLS (#EXT-X-KEY), delegate cleanly to FFmpeg directly
+    if "#EXT-X-KEY" in playlist_text and "METHOD=NONE" not in playlist_text:
+        return _download_hls_ffmpeg_fallback(media, playlist_url, dest_path, max_upload_bytes, logger)
+
+    seg_urls: list[str] = []
+    for line in playlist_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        seg_urls.append(urljoin(playlist_url, s))
+
+    if not seg_urls:
+        raise DownloadError("HLS_NO_SEGMENTS", "HLS playlist contained no downloadable segments.")
+
+    # SSRF check unique segment hosts
+    checked_hosts: set[str] = set()
+    for su in seg_urls:
+        h = (urlparse(su).hostname or "").lower()
+        if h not in checked_hosts:
+            assert_safe_public_url(su)
+            checked_hosts.add(h)
+
+    seg_dir = dest_path.parent / f"hls_segs_{secrets.token_hex(4)}"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    total_segs = len(seg_urls)
+    logger.info("Starting %d-thread Parallel HLS download (%d segments).", HLS_SEGMENT_WORKERS, total_segs)
+
+    lock = threading.Lock()
+    done_segs = 0
+    bytes_total_dl = 0
+    start_ts = time.monotonic()
+    last_log_ts = 0.0
+    last_cb_ts = 0.0
+
+    def _dl_seg(idx: int, seg_url: str) -> Path:
+        nonlocal done_segs, bytes_total_dl, last_log_ts, last_cb_ts
+        out_seg = seg_dir / f"seg_{idx:06d}.ts"
+        s = requests.Session()
+        s.cookies.update(media.cookies)
+        for attempt in range(4):
+            try:
+                resp = _open_safe_stream(seg_url, headers=media.extra_headers, session=s, timeout=(15, 30))
+                with resp:
+                    if resp.status_code >= 400:
+                        raise DownloadError("SEG_HTTP", f"HTTP {resp.status_code}", retriable=True)
+                    data = resp.content
+                out_seg.write_bytes(data)
+                with lock:
+                    done_segs += 1
+                    bytes_total_dl += len(data)
+                    if bytes_total_dl > max_upload_bytes:
+                        raise FileTooLargeError("FILE_TOO_LARGE", "HLS stream exceeds Telegram's upload limit.")
+                    now = time.monotonic()
+                    elapsed = max(now - start_ts, 0.1)
+                    speed_mbps = (bytes_total_dl / (1024 * 1024)) / elapsed
+                    pct = int((done_segs * 100) / total_segs)
+                    est_total = int((bytes_total_dl / max(done_segs, 1)) * total_segs)
+                    if now - last_log_ts >= 5.0 or done_segs == total_segs:
+                        logger.info(
+                            "Parallel HLS: %d%% (%d/%d segs, %.1f MB) @ %.2f MB/s",
+                            pct,
+                            done_segs,
+                            total_segs,
+                            bytes_total_dl / (1024 * 1024),
+                            speed_mbps,
+                        )
+                        last_log_ts = now
+                    if progress_cb and (now - last_cb_ts >= 6.0 or done_segs == total_segs):
+                        progress_cb(bytes_total_dl, est_total, pct, speed_mbps)
+                        last_cb_ts = now
+                return out_seg
+            except FileTooLargeError:
+                raise
+            except Exception:
+                if attempt == 3:
+                    raise DownloadError("HLS_SEG_FAILED", f"Failed to download segment {idx}.", retriable=True)
+                time.sleep(1.5 * (attempt + 1))
+        raise DownloadError("HLS_SEG_FAILED", "Segment retries exhausted.", retriable=True)
+
+    try:
+        seg_paths: list[Optional[Path]] = [None] * total_segs
+        with concurrent.futures.ThreadPoolExecutor(max_workers=HLS_SEGMENT_WORKERS) as pool:
+            fut_map = {pool.submit(_dl_seg, i, u): i for i, u in enumerate(seg_urls)}
+            for fut in concurrent.futures.as_completed(fut_map):
+                idx = fut_map[fut]
+                seg_paths[idx] = fut.result()
+
+        concat_file = seg_dir / "concat.txt"
+        with concat_file.open("w", encoding="utf-8") as cf:
+            for sp in seg_paths:
+                assert sp is not None
+                cf.write(f"file '{sp.as_posix()}'\n")
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
             "-i",
-            media.download_url,
+            str(concat_file),
             "-c",
             "copy",
             "-bsf:a",
             "aac_adtstoasc",
             "-movflags",
             "+faststart",
-            "-fs",
-            str(max_upload_bytes),
             str(dest_path),
         ]
-    )
+        logger.info("Remuxing %d HLS segments into MP4...", total_segs)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+        if proc.returncode != 0 or not dest_path.exists():
+            # Retry without aac_adtstoasc filter in case audio isn't ADTS
+            cmd2 = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
+            proc2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=300, check=False)
+            if proc2.returncode != 0 or not dest_path.exists():
+                raise DownloadError("HLS_REMUX_FAILED", "Could not assemble HLS video segments.", retriable=True)
 
-    logger.info("Starting lossless FFmpeg HLS remux to %s.", dest_path.name)
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise DownloadError("HLS_TIMEOUT", "HLS video download timed out.", retriable=True) from exc
+        actual_size = dest_path.stat().st_size
+        if actual_size < MIN_VALID_VIDEO_BYTES:
+            raise DownloadError("EMPTY_OR_TINY_FILE", "Assembled HLS video was empty.", retriable=True)
+        if actual_size > max_upload_bytes:
+            limit_mb = max_upload_bytes // (1024 * 1024)
+            raise FileTooLargeError("FILE_TOO_LARGE", f"Video exceeds Telegram's {limit_mb} MB limit.")
+        return actual_size, _sha256_file(dest_path)
+    finally:
+        shutil.rmtree(seg_dir, ignore_errors=True)
 
+
+def _download_hls_ffmpeg_fallback(
+    media: ResolvedMedia,
+    playlist_url: str,
+    dest_path: Path,
+    max_upload_bytes: int,
+    logger: logging.Logger,
+) -> tuple[int, str]:
+    header_lines = [f"{k}: {v}" for k, v in media.extra_headers.items() if k.lower() != "user-agent"]
+    if media.cookies:
+        header_lines.append("Cookie: " + "; ".join(f"{k}={v}" for k, v in media.cookies.items()))
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+        "-user_agent", media.extra_headers.get("User-Agent", BROWSER_UA),
+    ]
+    if header_lines:
+        cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
+    cmd.extend([
+        "-i", playlist_url, "-c", "copy", "-movflags", "+faststart",
+        "-fs", str(max_upload_bytes), str(dest_path),
+    ])
+    logger.info("Running FFmpeg encrypted HLS remux...")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
     if proc.returncode != 0 or not dest_path.exists():
-        logger.warning("FFmpeg HLS remux failed (rc=%s): %s", proc.returncode, _safe_preview(proc.stderr))
-        raise DownloadError(
-            "HLS_FFMPEG_FAILED",
-            "Could not assemble video stream from TeraBox.",
-            retriable=True,
-        )
+        raise DownloadError("HLS_FFMPEG_FAILED", "Could not download encrypted HLS stream.", retriable=True)
+    return dest_path.stat().st_size, _sha256_file(dest_path)
 
-    actual_size = dest_path.stat().st_size
-    if actual_size < MIN_VALID_VIDEO_BYTES:
-        raise DownloadError("EMPTY_OR_TINY_FILE", "Downloaded video was empty.", retriable=True)
-    if actual_size >= max_upload_bytes:
-        limit_mb = max_upload_bytes // (1024 * 1024)
-        raise FileTooLargeError(
-            "FILE_TOO_LARGE",
-            f"This video exceeds Telegram's {limit_mb} MB upload limit.",
-        )
 
-    hasher = hashlib.sha256()
-    with dest_path.open("rb") as fh:
-        while True:
-            chunk = fh.read(DOWNLOAD_CHUNK_BYTES)
-            if not chunk:
-                break
-            hasher.update(chunk)
-
-    return actual_size, hasher.hexdigest()
+def maybe_remux_mkv_to_mp4(video_path: Path, workdir: Path, logger: logging.Logger) -> Path:
+    """Losslessly remuxes .mkv to .mp4 (+faststart) for native Telegram streaming; keeps .mkv on failure."""
+    if video_path.suffix.lower() != ".mkv":
+        return video_path
+    mp4_path = workdir / f"{video_path.stem}.mp4"
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path),
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-c", "copy", "-movflags", "+faststart",
+        str(mp4_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        if proc.returncode == 0 and mp4_path.exists() and mp4_path.stat().st_size > MIN_VALID_VIDEO_BYTES:
+            logger.info("Losslessly remuxed MKV -> MP4 for smooth Telegram streaming.")
+            video_path.unlink(missing_ok=True)
+            return mp4_path
+    except Exception:
+        pass
+    mp4_path.unlink(missing_ok=True)
+    return video_path
 
 
 def probe_video_metadata(file_path: Path) -> tuple[int, int, int, str]:
-    """Verifies the downloaded file via ffprobe and returns (duration, width, height, mime_type)."""
     cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration,format_name:stream=codec_type,width,height",
-        "-of",
-        "json",
-        str(file_path),
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration,format_name:stream=codec_type,width,height",
+        "-of", "json", str(file_path),
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
@@ -1765,18 +1912,11 @@ def probe_video_metadata(file_path: Path) -> tuple[int, int, int, str]:
             "The downloaded file appears corrupted or is not a supported video format.",
         )
 
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        raise MediaValidationError("FFPROBE_PARSE_ERROR", "Could not parse media metadata.") from exc
-
+    data = json.loads(proc.stdout or "{}")
     streams = data.get("streams") or []
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     if not video_stream:
-        raise MediaValidationError(
-            "NOT_A_VIDEO",
-            "The TeraBox link did not resolve to a valid video file.",
-        )
+        raise MediaValidationError("NOT_A_VIDEO", "The TeraBox link did not resolve to a valid video file.")
 
     width = int(video_stream.get("width") or 0)
     height = int(video_stream.get("height") or 0)
@@ -1792,23 +1932,13 @@ def probe_video_metadata(file_path: Path) -> tuple[int, int, int, str]:
 
 
 def generate_video_thumbnail(video_path: Path, workdir: Path, duration: int) -> Optional[Path]:
-    """Generates a Telegram-compliant JPEG thumbnail (<=320px, <200KB) via ffmpeg."""
     thumb_path = workdir / "thumb.jpg"
     seek_sec = min(max(1, duration // 5), 10) if duration > 2 else 0
     cmd = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        str(seek_sec),
-        "-i",
-        str(video_path),
-        "-vframes",
-        "1",
-        "-vf",
-        "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
-        "-q:v",
-        "5",
-        str(thumb_path),
+        "ffmpeg", "-y", "-ss", str(seek_sec), "-i", str(video_path),
+        "-vframes", "1",
+        "-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+        "-q:v", "5", str(thumb_path),
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
@@ -1824,13 +1954,9 @@ def download_and_verify_video(
     resolver: FlowVideoResolver,
     workdir: Path,
     max_upload_bytes: int,
-    progress_cb: Optional[Callable[[int, int, Optional[int]], None]] = None,
+    progress_cb: Optional[Callable[[int, int, Optional[int], float], None]] = None,
     logger: Optional[logging.Logger] = None,
 ) -> DownloadedVideo:
-    """
-    Resolves and downloads the video to disk (direct streaming OR lossless HLS remux)
-    with retries, expired-URL re-resolution, size checks, SHA-256 hashing, and FFprobe verification.
-    """
     log = logger or logging.getLogger(__name__)
     media = resolver.resolve(share_url)
     last_error: Optional[Exception] = None
@@ -1849,167 +1975,142 @@ def download_and_verify_video(
             dest_path.unlink()
 
         try:
+            # Route A: HLS stream directly
             if media.is_hls:
-                actual_size, sha256_hex = _download_hls_to_mp4(media, dest_path, max_upload_bytes, log)
-                duration, width, height, mime_type = probe_video_metadata(dest_path)
-                thumb_path = generate_video_thumbnail(dest_path, workdir, duration)
-                return DownloadedVideo(
-                    file_path=dest_path,
-                    filename=media.filename,
-                    file_size=actual_size,
-                    sha256=sha256_hex,
-                    mime_type=mime_type,
-                    duration=duration,
-                    width=width,
-                    height=height,
-                    thumbnail_path=thumb_path,
+                actual_size, sha256_hex = _download_hls_parallel_to_mp4(
+                    media, dest_path, max_upload_bytes, progress_cb, log
                 )
-
-            # Clean dedicated download session (never polluted with JSON/CORS headers)
-            dl_session = requests.Session()
-            if media.cookies:
-                dl_session.cookies.update(media.cookies)
-            dl_headers = {
-                "User-Agent": BROWSER_UA,
-                "Accept": "*/*",
-                "Accept-Language": "en-US,en;q=0.9",
-                **media.extra_headers,
-            }
-
-            resp = _open_safe_stream(media.download_url, headers=dl_headers, session=dl_session)
-            switched_to_hls = False
-            with resp:
-                if resp.status_code in (401, 403, 410):
-                    log.warning(
-                        "Download URL returned HTTP %s on attempt %d; re-resolving.",
-                        resp.status_code,
-                        attempt,
-                    )
-                    if attempt < MAX_DOWNLOAD_RETRIES:
-                        resolver.csrf_token = ""
-                        media = resolver.resolve(share_url)
-                        continue
-                    raise ExpiredShareError(
-                        "DOWNLOAD_URL_EXPIRED",
-                        "The temporary video link expired before download could finish. Please try again.",
-                    )
-
-                if resp.status_code not in (200, 206):
-                    raise DownloadError(
-                        "DOWNLOAD_HTTP_ERROR",
-                        f"Media server returned HTTP {resp.status_code}.",
-                        retriable=resp.status_code >= 500 or resp.status_code == 429,
-                    )
-
-                content_type = (resp.headers.get("Content-Type") or "").lower()
-                log.info(
-                    "Download stream opened: HTTP %s | Content-Type=%s | Content-Length=%s",
-                    resp.status_code,
-                    content_type or "unknown",
-                    resp.headers.get("Content-Length") or "unknown",
-                )
-
-                # Detect HLS returned dynamically by Content-Type
-                if any(hct in content_type for hct in HLS_CONTENT_TYPES):
-                    media.is_hls = True
-                    switched_to_hls = True
-
-                if not switched_to_hls:
-                    if any(bad in content_type for bad in NON_MEDIA_CONTENT_TYPES):
-                        raise DownloadError(
-                            "INVALID_CONTENT_TYPE",
-                            "The resolved link returned a web page instead of a downloadable video.",
-                            retriable=False,
+            else:
+                # Route B: Turbo aria2c (16 connections) -> Python Range (8 threads) -> Single stream
+                used_turbo = False
+                if shutil.which("aria2c"):
+                    try:
+                        actual_size, sha256_hex = _download_with_aria2c(
+                            media, dest_path, max_upload_bytes, progress_cb, log
                         )
-
-                    cl_header = resp.headers.get("Content-Length")
-                    content_length = int(cl_header) if (cl_header and cl_header.isdigit()) else None
-                    if content_length is not None and content_length > max_upload_bytes:
-                        limit_mb = max_upload_bytes // (1024 * 1024)
-                        actual_mb = content_length / (1024 * 1024)
-                        raise FileTooLargeError(
-                            "FILE_TOO_LARGE",
-                            f"This video is {actual_mb:.1f} MB, which exceeds Telegram's {limit_mb} MB upload limit.",
+                        used_turbo = True
+                    except ThrottledDownloadError:
+                        # Auto-switch immediately to high-speed Parallel HLS!
+                        assert media.hls_fallback_url
+                        media = ResolvedMedia(
+                            download_url=media.hls_fallback_url,
+                            filename=sanitize_filename(Path(media.filename).stem + ".mp4"),
+                            expected_size=None,
+                            extra_headers=media.extra_headers,
+                            cookies=media.cookies,
+                            is_hls=True,
+                            source="auto_hls_fallback",
                         )
+                        dest_path = workdir / media.filename
+                        actual_size, sha256_hex = _download_hls_parallel_to_mp4(
+                            media, dest_path, max_upload_bytes, progress_cb, log
+                        )
+                        used_turbo = True
+                    except FileTooLargeError:
+                        raise
+                    except DownloadError as aria_err:
+                        log.warning("aria2c attempt failed (%s); falling back to Python downloader.", aria_err.code)
 
-                    hasher = hashlib.sha256()
-                    bytes_written = 0
-                    last_report_ts = 0.0
-                    last_report_pct = -1
+                if not used_turbo and media.supports_range and media.expected_size and media.expected_size >= 8 * 1024 * 1024:
+                    try:
+                        actual_size, sha256_hex = _download_with_python_range(
+                            media, dest_path, media.expected_size, progress_cb, log
+                        )
+                        used_turbo = True
+                    except ThrottledDownloadError:
+                        assert media.hls_fallback_url
+                        media = ResolvedMedia(
+                            download_url=media.hls_fallback_url,
+                            filename=sanitize_filename(Path(media.filename).stem + ".mp4"),
+                            expected_size=None,
+                            extra_headers=media.extra_headers,
+                            cookies=media.cookies,
+                            is_hls=True,
+                            source="auto_hls_fallback",
+                        )
+                        dest_path = workdir / media.filename
+                        actual_size, sha256_hex = _download_hls_parallel_to_mp4(
+                            media, dest_path, max_upload_bytes, progress_cb, log
+                        )
+                        used_turbo = True
+                    except Exception as range_err:
+                        log.warning("Python Range fallback failed (%s); using single stream.", type(range_err).__name__)
 
-                    with dest_path.open("wb") as fh:
-                        for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
-                            if not chunk:
+                if not used_turbo:
+                    # Single-stream fallback with live speed logging every 5s
+                    dl_session = requests.Session()
+                    dl_session.cookies.update(media.cookies)
+                    dl_headers = {"User-Agent": BROWSER_UA, "Accept": "*/*", **media.extra_headers}
+                    resp = _open_safe_stream(media.download_url, headers=dl_headers, session=dl_session)
+                    with resp:
+                        if resp.status_code in (401, 403, 410):
+                            if attempt < MAX_DOWNLOAD_RETRIES:
+                                resolver.csrf_token = ""
+                                media = resolver.resolve(share_url)
                                 continue
-                            if bytes_written == 0 and chunk.lstrip().startswith(b"#EXTM3U"):
-                                media.is_hls = True
-                                switched_to_hls = True
-                                break
-                            bytes_written += len(chunk)
-                            if bytes_written > max_upload_bytes:
-                                limit_mb = max_upload_bytes // (1024 * 1024)
-                                raise FileTooLargeError(
-                                    "FILE_TOO_LARGE",
-                                    f"Download stopped because the video exceeds Telegram's {limit_mb} MB upload limit.",
-                                )
-                            fh.write(chunk)
-                            hasher.update(chunk)
+                            raise ExpiredShareError("DOWNLOAD_URL_EXPIRED", "Temporary video link expired.")
+                        if resp.status_code not in (200, 206):
+                            raise DownloadError("DOWNLOAD_HTTP_ERROR", f"HTTP {resp.status_code}", retriable=True)
+                        ct = (resp.headers.get("Content-Type") or "").lower()
+                        if any(bad in ct for bad in NON_MEDIA_CONTENT_TYPES):
+                            raise DownloadError("INVALID_CONTENT_TYPE", "Resolved link returned a web page.", retriable=False)
+                        cl_header = resp.headers.get("Content-Length")
+                        content_length = int(cl_header) if (cl_header and cl_header.isdigit()) else None
+                        if content_length and content_length > max_upload_bytes:
+                            raise FileTooLargeError("FILE_TOO_LARGE", "Video exceeds Telegram upload limit.")
 
-                            if progress_cb:
+                        hasher = hashlib.sha256()
+                        bytes_written = 0
+                        start_ts = time.monotonic()
+                        last_log_ts = 0.0
+                        last_cb_ts = 0.0
+                        with dest_path.open("wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                                if not chunk:
+                                    continue
+                                bytes_written += len(chunk)
+                                if bytes_written > max_upload_bytes:
+                                    raise FileTooLargeError("FILE_TOO_LARGE", "Video exceeds Telegram upload limit.")
+                                fh.write(chunk)
+                                hasher.update(chunk)
                                 now = time.monotonic()
-                                pct = (
-                                    int((bytes_written * 100) / content_length)
-                                    if content_length and content_length > 0
-                                    else None
-                                )
-                                if (now - last_report_ts >= 8.0) and (
-                                    pct is None or pct >= last_report_pct + 10
-                                ):
-                                    progress_cb(bytes_written, content_length or 0, pct)
-                                    last_report_ts = now
-                                    if pct is not None:
-                                        last_report_pct = pct
+                                elapsed = max(now - start_ts, 0.1)
+                                speed_mbps = (bytes_written / (1024 * 1024)) / elapsed
+                                pct = int((bytes_written * 100) / content_length) if content_length else None
+                                if now - last_log_ts >= 5.0:
+                                    log.info(
+                                        "Stream download: %s (%.1f / %.1f MB) @ %.2f MB/s",
+                                        f"{pct}%" if pct is not None else "?",
+                                        bytes_written / (1024 * 1024),
+                                        (content_length or 0) / (1024 * 1024),
+                                        speed_mbps,
+                                    )
+                                    last_log_ts = now
+                                if progress_cb and (now - last_cb_ts >= 6.0):
+                                    progress_cb(bytes_written, content_length or 0, pct, speed_mbps)
+                                    last_cb_ts = now
+                    actual_size = dest_path.stat().st_size
+                    if actual_size < MIN_VALID_VIDEO_BYTES:
+                        raise DownloadError("EMPTY_OR_TINY_FILE", "Downloaded file was empty.", retriable=True)
+                    if content_length and actual_size != content_length:
+                        raise DownloadError("PARTIAL_DOWNLOAD", "Download interrupted.", retriable=True)
+                    sha256_hex = hasher.hexdigest()
 
-            if switched_to_hls:
-                if dest_path.exists():
-                    dest_path.unlink()
-                actual_size, sha256_hex = _download_hls_to_mp4(media, dest_path, max_upload_bytes, log)
-                duration, width, height, mime_type = probe_video_metadata(dest_path)
-                thumb_path = generate_video_thumbnail(dest_path, workdir, duration)
-                return DownloadedVideo(
-                    file_path=dest_path,
-                    filename=media.filename,
-                    file_size=actual_size,
-                    sha256=sha256_hex,
-                    mime_type=mime_type,
-                    duration=duration,
-                    width=width,
-                    height=height,
-                    thumbnail_path=thumb_path,
-                )
+            # Verify video metadata & optionally remux MKV -> MP4 for Telegram inline streaming
+            probe_video_metadata(dest_path)
+            final_path = maybe_remux_mkv_to_mp4(dest_path, workdir, log)
+            if final_path != dest_path:
+                actual_size = final_path.stat().st_size
+                sha256_hex = _sha256_file(final_path)
 
-            actual_size = dest_path.stat().st_size
-            if actual_size < MIN_VALID_VIDEO_BYTES:
-                raise DownloadError(
-                    "EMPTY_OR_TINY_FILE",
-                    "Downloaded file was empty or incomplete.",
-                    retriable=True,
-                )
-            if content_length is not None and actual_size != content_length:
-                raise DownloadError(
-                    "PARTIAL_DOWNLOAD",
-                    "Video download was interrupted before completion.",
-                    retriable=True,
-                )
-
-            duration, width, height, mime_type = probe_video_metadata(dest_path)
-            thumb_path = generate_video_thumbnail(dest_path, workdir, duration)
+            duration, width, height, mime_type = probe_video_metadata(final_path)
+            thumb_path = generate_video_thumbnail(final_path, workdir, duration)
 
             return DownloadedVideo(
-                file_path=dest_path,
-                filename=media.filename,
+                file_path=final_path,
+                filename=final_path.name,
                 file_size=actual_size,
-                sha256=hasher.hexdigest(),
+                sha256=sha256_hex,
                 mime_type=mime_type,
                 duration=duration,
                 width=width,
@@ -2019,11 +2120,11 @@ def download_and_verify_video(
 
         except (FileTooLargeError, MediaValidationError, ExpiredShareError):
             if dest_path.exists():
-                dest_path.unlink()
+                dest_path.unlink(missing_ok=True)
             raise
         except (requests.Timeout, requests.RequestException) as exc:
             if dest_path.exists():
-                dest_path.unlink()
+                dest_path.unlink(missing_ok=True)
             last_error = DownloadError(
                 "DOWNLOAD_TIMEOUT" if isinstance(exc, requests.Timeout) else "DOWNLOAD_NETWORK",
                 "Network interruption while downloading the video.",
@@ -2031,7 +2132,7 @@ def download_and_verify_video(
             )
         except DownloadError as exc:
             if dest_path.exists():
-                dest_path.unlink()
+                dest_path.unlink(missing_ok=True)
             if not exc.retriable:
                 raise
             last_error = exc
@@ -2050,8 +2151,6 @@ def download_and_verify_video(
 # ---------------------------------------------------------------------------
 
 class WorkerCallbackClient:
-    """Sends authenticated job progress and completion reports to the Cloudflare Worker."""
-
     def __init__(
         self,
         callback_url: str,
@@ -2074,45 +2173,32 @@ class WorkerCallbackClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-
-        last_exc: Optional[Exception] = None
         for attempt in range(1, 4):
             try:
-                resp = requests.post(
-                    self.callback_url,
-                    json=body,
-                    headers=headers,
-                    timeout=20,
-                )
+                resp = requests.post(self.callback_url, json=body, headers=headers, timeout=20)
                 if resp.status_code < 300:
                     try:
                         return resp.json()
                     except ValueError:
                         return {"ok": True}
                 if 400 <= resp.status_code < 500 and resp.status_code != 429:
-                    self.logger.error(
-                        "Worker callback rejected event=%s with HTTP %s", event, resp.status_code
-                    )
                     return {"ok": False, "status": resp.status_code}
-            except requests.RequestException as exc:
-                last_exc = exc
-
+            except requests.RequestException:
+                pass
             if attempt < 3:
                 time.sleep(2 ** attempt)
-
-        self.logger.warning("Worker callback failed for event=%s: %s", event, last_exc)
         return {"ok": False}
 
 
 # ---------------------------------------------------------------------------
-# Isolated Telethon MTProto Backup Uploader
+# Turbo Parallel Telethon MTProto Backup Uploader
 # ---------------------------------------------------------------------------
 
 class MTProtoBackupUploader:
     """
-    Uploads the verified full video to the private Telegram Backup Channel
-    using Telethon MTProto (Bot session by default; optional explicit user session).
-    Includes resilient PeerChannel resolution for fresh MemorySession bot logins.
+    Uploads the verified full video to the private Telegram Backup Channel via Telethon MTProto.
+    Uses 6 concurrent SaveBigFilePartRequest workers (512 KB chunks) for files > 10 MB
+    to maximize GitHub Actions upload throughput, with safe fallback to standard send_file.
     """
 
     def __init__(
@@ -2135,10 +2221,6 @@ class MTProtoBackupUploader:
 
     async def _connect_client(self) -> TelegramClient:
         if self.allow_user_session_fallback and self.user_session_string:
-            self.logger.warning(
-                "Using explicitly configured user MTProto session fallback. "
-                "Keep TELEGRAM_USER_SESSION_STRING tightly restricted."
-            )
             client = TelegramClient(
                 StringSession(self.user_session_string),
                 self.api_id,
@@ -2150,10 +2232,7 @@ class MTProtoBackupUploader:
             await client.connect()
             if not await client.is_user_authorized():
                 await client.disconnect()
-                raise MTProtoUploadError(
-                    "MTPROTO_AUTH_ERROR",
-                    "Configured Telegram user session is invalid or expired.",
-                )
+                raise MTProtoUploadError("MTPROTO_AUTH_ERROR", "Configured user session is invalid.")
             return client
 
         client = TelegramClient(
@@ -2179,15 +2258,96 @@ class MTProtoBackupUploader:
             pass
         raw_str = str(raw_id)
         if raw_str.startswith("-100"):
-            bare_id = int(raw_str[4:])
-            return await client.get_entity(PeerChannel(bare_id))
+            return await client.get_entity(PeerChannel(int(raw_str[4:])))
         raise ValueError(f"Could not resolve backup channel entity for ID {raw_id}")
+
+    async def _parallel_upload_big_file(
+        self,
+        client: TelegramClient,
+        video: DownloadedVideo,
+        progress_cb: Optional[Callable[[int, int, int, float], None]],
+    ) -> InputFileBig:
+        file_size = video.file_size
+        total_parts = math.ceil(file_size / MTPROTO_PART_SIZE)
+        file_id = secrets.randbits(63)
+        queue: asyncio.Queue[int] = asyncio.Queue()
+        for part_idx in range(total_parts):
+            queue.put_nowait(part_idx)
+
+        sent_bytes = 0
+        start_ts = time.monotonic()
+        last_log_ts = 0.0
+        last_cb_ts = 0.0
+
+        self.logger.info(
+            "Starting %d-worker parallel MTProto upload (%.1f MB, %d parts).",
+            MTPROTO_UPLOAD_WORKERS,
+            file_size / (1024 * 1024),
+            total_parts,
+        )
+
+        async def _worker() -> None:
+            nonlocal sent_bytes, last_log_ts, last_cb_ts
+            while True:
+                try:
+                    part_idx = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                offset = part_idx * MTPROTO_PART_SIZE
+                with video.file_path.open("rb") as fh:
+                    fh.seek(offset)
+                    data = fh.read(MTPROTO_PART_SIZE)
+
+                for attempt in range(1, 5):
+                    try:
+                        ok = await client(SaveBigFilePartRequest(file_id, part_idx, total_parts, data))
+                        if not ok:
+                            raise RuntimeError(f"Telegram rejected part {part_idx}")
+                        break
+                    except FloodWaitError as fw:
+                        if fw.seconds > MAX_FLOODWAIT_SECONDS:
+                            raise
+                        self.logger.warning("MTProto FloodWait on part %d: sleeping %ds", part_idx, fw.seconds + 1)
+                        await asyncio.sleep(fw.seconds + 1)
+                    except Exception:
+                        if attempt == 4:
+                            raise
+                        await asyncio.sleep(2 * attempt)
+
+                sent_bytes += len(data)
+                now = time.monotonic()
+                elapsed = max(now - start_ts, 0.1)
+                speed_mbps = (sent_bytes / (1024 * 1024)) / elapsed
+                pct = min(100, int((sent_bytes * 100) / file_size))
+                if now - last_log_ts >= 5.0 or sent_bytes >= file_size:
+                    self.logger.info(
+                        "MTProto upload: %d%% (%.1f / %.1f MB) @ %.2f MB/s",
+                        pct,
+                        sent_bytes / (1024 * 1024),
+                        file_size / (1024 * 1024),
+                        speed_mbps,
+                    )
+                    last_log_ts = now
+                if progress_cb and (now - last_cb_ts >= 6.0 or sent_bytes >= file_size):
+                    progress_cb(sent_bytes, file_size, pct, speed_mbps)
+                    last_cb_ts = now
+
+        workers = [asyncio.create_task(_worker()) for _ in range(min(MTPROTO_UPLOAD_WORKERS, total_parts))]
+        try:
+            await asyncio.gather(*workers)
+        except Exception:
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            raise
+
+        return InputFileBig(id=file_id, parts=total_parts, name=video.filename)
 
     async def upload_backup(
         self,
         video: DownloadedVideo,
         job_id: str,
-        progress_cb: Optional[Callable[[int, int, int], None]] = None,
+        progress_cb: Optional[Callable[[int, int, int, float], None]] = None,
     ) -> BackupResult:
         client = await self._connect_client()
         try:
@@ -2197,7 +2357,7 @@ class MTProtoBackupUploader:
                 self.logger.error("Failed to resolve backup channel entity: %s", type(exc).__name__)
                 raise MTProtoUploadError(
                     "BACKUP_CHANNEL_INACCESSIBLE",
-                    "Backup channel is unreachable. Ensure the bot is an admin in the private backup channel and the -100 ID is correct.",
+                    "Backup channel is unreachable. Ensure the bot is an admin in the private backup channel.",
                 ) from exc
 
             attributes = [
@@ -2211,26 +2371,44 @@ class MTProtoBackupUploader:
             ]
             caption = f"{video.filename}\nJob: {job_id}\n{BRAND_FOOTER}"
 
-            last_report_ts = 0.0
-            last_report_pct = -1
+            upload_target: Any = str(video.file_path)
+            if video.file_size > 10 * 1024 * 1024:
+                try:
+                    upload_target = await self._parallel_upload_big_file(client, video, progress_cb)
+                except Exception as exc:
+                    self.logger.warning(
+                        "Parallel MTProto upload failed (%s); falling back to standard send_file.",
+                        type(exc).__name__,
+                    )
+                    upload_target = str(video.file_path)
+
+            start_ts = time.monotonic()
+            last_cb_ts = 0.0
 
             def _telethon_progress(sent: int, total: int) -> None:
-                nonlocal last_report_ts, last_report_pct
+                nonlocal last_cb_ts
                 if not progress_cb or total <= 0:
                     return
-                pct = min(100, int((sent * 100) / total))
                 now = time.monotonic()
-                if (now - last_report_ts >= 8.0 and pct >= last_report_pct + 10) or pct == 100:
-                    progress_cb(sent, total, pct)
-                    last_report_ts = now
-                    last_report_pct = pct
+                pct = min(100, int((sent * 100) / total))
+                speed_mbps = (sent / (1024 * 1024)) / max(now - start_ts, 0.1)
+                if now - last_cb_ts >= 6.0 or pct == 100:
+                    self.logger.info(
+                        "MTProto upload: %d%% (%.1f / %.1f MB) @ %.2f MB/s",
+                        pct,
+                        sent / (1024 * 1024),
+                        total / (1024 * 1024),
+                        speed_mbps,
+                    )
+                    progress_cb(sent, total, pct, speed_mbps)
+                    last_cb_ts = now
 
             sent_msg = None
             for attempt in range(1, MAX_UPLOAD_RETRIES + 1):
                 try:
                     sent_msg = await client.send_file(
                         entity,
-                        file=str(video.file_path),
+                        file=upload_target,
                         caption=caption,
                         thumb=str(video.thumbnail_path) if video.thumbnail_path else None,
                         mime_type=video.mime_type,
@@ -2238,16 +2416,12 @@ class MTProtoBackupUploader:
                         supports_streaming=True,
                         force_document=False,
                         part_size_kb=512,
-                        progress_callback=_telethon_progress,
+                        progress_callback=_telethon_progress if isinstance(upload_target, str) else None,
                     )
                     break
                 except FloodWaitError as exc:
                     if exc.seconds > MAX_FLOODWAIT_SECONDS:
-                        raise MTProtoUploadError(
-                            "TELEGRAM_FLOODWAIT",
-                            "Telegram rate-limited the upload for too long. Please retry later.",
-                        ) from exc
-                    self.logger.warning("Telegram FloodWait: sleeping %ds.", exc.seconds + 1)
+                        raise MTProtoUploadError("TELEGRAM_FLOODWAIT", "Telegram rate-limited upload.") from exc
                     await asyncio.sleep(exc.seconds + 1)
                 except (ChatWriteForbiddenError, ChatAdminRequiredError, ChannelPrivateError) as exc:
                     raise MTProtoUploadError(
@@ -2256,26 +2430,15 @@ class MTProtoBackupUploader:
                     ) from exc
                 except (RPCError, OSError, asyncio.TimeoutError) as exc:
                     if attempt >= MAX_UPLOAD_RETRIES:
-                        raise MTProtoUploadError(
-                            "MTPROTO_UPLOAD_FAILED",
-                            "Video upload to Telegram failed after multiple retries.",
-                        ) from exc
-                    backoff = 3 * attempt
-                    self.logger.warning("MTProto upload attempt %d failed; retrying in %ds.", attempt, backoff)
-                    await asyncio.sleep(backoff)
+                        raise MTProtoUploadError("MTPROTO_UPLOAD_FAILED", "Upload to Telegram failed.") from exc
+                    await asyncio.sleep(3 * attempt)
 
             if sent_msg is None or not getattr(sent_msg, "id", None):
-                raise BackupVerificationError(
-                    "BACKUP_MISSING_ID",
-                    "Telegram did not return a valid backup message ID.",
-                )
+                raise BackupVerificationError("BACKUP_MISSING_ID", "Telegram did not return a backup message ID.")
 
             verified_msg = await client.get_messages(entity, ids=sent_msg.id)
             if not verified_msg or not getattr(verified_msg, "media", None):
-                raise BackupVerificationError(
-                    "BACKUP_VERIFICATION_FAILED",
-                    "Uploaded backup message could not be verified in the backup channel.",
-                )
+                raise BackupVerificationError("BACKUP_VERIFICATION_FAILED", "Backup message could not be verified.")
 
             return BackupResult(
                 channel_id=self.backup_channel_id,
@@ -2337,9 +2500,10 @@ def run_job() -> int:
         share_url = validate_terabox_url(share_url_raw)
         callback.send_event("resolving")
         logger.info(
-            "Job %s: resolving TeraBox link (ndus_configured=%s).",
+            "Job %s: resolving TeraBox link (ndus_configured=%s, aria2c=%s).",
             job_id,
             "yes" if ndus_cookie else "no",
+            "yes" if shutil.which("aria2c") else "no",
         )
 
         resolver = FlowVideoResolver(
@@ -2356,11 +2520,12 @@ def run_job() -> int:
             resolver=resolver,
             workdir=workdir,
             max_upload_bytes=max_upload_bytes,
-            progress_cb=lambda done, total, pct: callback.send_event(
+            progress_cb=lambda done, total, pct, speed: callback.send_event(
                 "downloading",
                 {
                     "bytes_done": done,
                     "bytes_total": total,
+                    "speed_mbps": round(speed, 2),
                     **({"percent": pct} if pct is not None else {}),
                 },
             ),
@@ -2368,10 +2533,10 @@ def run_job() -> int:
         )
 
         logger.info(
-            "Job %s: download verified (%s, %d bytes, %ds, %dx%d, sha256=%s).",
+            "Job %s: download verified (%s, %.1f MB, %ds, %dx%d, sha256=%s).",
             job_id,
             video.filename,
-            video.file_size,
+            video.file_size / (1024 * 1024),
             video.duration,
             video.width,
             video.height,
@@ -2379,11 +2544,7 @@ def run_job() -> int:
         )
         callback.send_event(
             "download_verified",
-            {
-                "filename": video.filename,
-                "file_size": video.file_size,
-                "duration": video.duration,
-            },
+            {"filename": video.filename, "file_size": video.file_size, "duration": video.duration},
         )
 
         callback.send_event("uploading_backup", {"percent": 0})
@@ -2400,9 +2561,14 @@ def run_job() -> int:
             uploader.upload_backup(
                 video=video,
                 job_id=job_id,
-                progress_cb=lambda sent, total, pct: callback.send_event(
+                progress_cb=lambda sent, total, pct, speed: callback.send_event(
                     "uploading_backup",
-                    {"bytes_sent": sent, "bytes_total": total, "percent": pct},
+                    {
+                        "bytes_sent": sent,
+                        "bytes_total": total,
+                        "percent": pct,
+                        "speed_mbps": round(speed, 2),
+                    },
                 ),
             )
         )
@@ -2435,10 +2601,7 @@ def run_job() -> int:
 
     except JobError as exc:
         logger.error("Job %s failed [%s]: %s", job_id, exc.code, exc.user_message)
-        callback.send_event(
-            "failed",
-            {"error_code": exc.code, "user_message": exc.user_message},
-        )
+        callback.send_event("failed", {"error_code": exc.code, "user_message": exc.user_message})
         return 1
     except Exception as exc:
         logger.exception("Job %s unexpected failure: %s", job_id, type(exc).__name__)
