@@ -554,7 +554,7 @@ class NativeTeraBoxResolver:
         if code in (400141, 4000023, -6):
             raise ResolverAPIError(
                 "TERABOX_AUTH_REQUIRED",
-                "TeraBox requested session verification. Configure TERABOX_NDUS_COOKIE.",
+                "TeraBox temporarily blocked access to this link. Please try again shortly.",
                 retriable=False,
             )
         raise ResolverAPIError(
@@ -631,17 +631,19 @@ class NativeTeraBoxResolver:
         url: str,
         headers: dict[str, str],
         cookies: dict[str, str],
-    ) -> tuple[bool, str, bool, Optional[int]]:
+    ) -> tuple[bool, str, bool, Optional[int], float]:
         """
-        Probes candidate URL following redirects manually (SSRF-safe).
-        Returns (ok, final_url, supports_range, total_size).
+        Probes candidate URL following redirects manually (SSRF-safe) AND measures real
+        download throughput over a ~1 MB sample (capped at 2.5s) so throttled links are
+        detected instantly instead of wasting 12-50 seconds.
+        Returns (ok, final_url, supports_range, total_size, speed_mbps).
         """
         try:
-            probe_headers = {**headers, "Range": "bytes=0-1023"}
+            probe_headers = {**headers, "Range": "bytes=0-1048575"}
             s = requests.Session()
             s.cookies.update(cookies)
             resp, final_url = _open_safe_stream_with_final_url(
-                url, headers=probe_headers, session=s, timeout=(15, 20)
+                url, headers=probe_headers, session=s, timeout=(10, 12)
             )
             with resp:
                 ct = (resp.headers.get("Content-Type") or "").lower()
@@ -659,17 +661,32 @@ class NativeTeraBoxResolver:
                     cl = resp.headers.get("Content-Length") or ""
                     if cl.isdigit():
                         total_size = int(cl)
+
+                speed_mbps = 0.0
+                if ok:
+                    t0 = time.monotonic()
+                    read_b = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        read_b += len(chunk)
+                        if read_b >= 1048576 or (time.monotonic() - t0) >= 2.2:
+                            break
+                    elapsed = max(time.monotonic() - t0, 0.05)
+                    speed_mbps = (read_b / (1024 * 1024)) / elapsed
+
                 self.logger.info(
-                    "Native dlink probe -> HTTP %s | Content-Type=%s | range=%s | ok=%s",
+                    "Native dlink probe -> HTTP %s | Content-Type=%s | range=%s | speed=%.2f MB/s | ok=%s",
                     resp.status_code,
                     ct or "unknown",
                     supports_range,
+                    speed_mbps,
                     ok,
                 )
-                return ok, final_url, supports_range, total_size
+                return ok, final_url, supports_range, total_size, speed_mbps
         except Exception as exc:
             self.logger.warning("Native dlink probe failed: %s", type(exc).__name__)
-            return False, url, False, None
+            return False, url, False, None, 0.0
 
     def _try_share_download(
         self,
@@ -729,10 +746,10 @@ class NativeTeraBoxResolver:
         if not (share_id and uk and fs_id):
             return None, None
         for stream_type, label in (
-            ("M3U8_AUTO_1080", "1080p Turbo Stream"),
-            ("M3U8_AUTO_720", "720p Turbo Stream"),
-            ("M3U8_AUTO_480", "480p Turbo Stream"),
-            ("M3U8_AUTO_360", "360p Turbo Stream"),
+            ("M3U8_AUTO_1080", "1080p HD"),
+            ("M3U8_AUTO_720", "720p HD"),
+            ("M3U8_AUTO_480", "480p"),
+            ("M3U8_AUTO_360", "360p"),
         ):
             params = {
                 "uk": str(uk),
@@ -908,25 +925,58 @@ class NativeTeraBoxResolver:
                         session, base, js_token, share_id, uk, sign, timestamp, fs_id
                     )
 
+                def _choose_fastest(
+                    final_url: str,
+                    supports_range: bool,
+                    probed_size: Optional[int],
+                    speed_mbps: float,
+                    src_tag: str,
+                ) -> ResolvedMedia:
+                    real_size = probed_size or expected_size
+                    if (
+                        hls_fallback
+                        and real_size
+                        and real_size >= THROTTLE_FILE_MIN_BYTES
+                        and speed_mbps < 0.9
+                    ):
+                        self.logger.info(
+                            "Direct probe speed %.2f MB/s is throttled for %.1f MB video -> instant 24x HLS launch!",
+                            speed_mbps,
+                            real_size / (1024 * 1024),
+                        )
+                        return ResolvedMedia(
+                            download_url=hls_fallback,
+                            filename=sanitize_filename(Path(filename).stem + ".mp4"),
+                            expected_size=None,
+                            extra_headers=dl_headers,
+                            cookies=cookie_dict,
+                            is_hls=True,
+                            quality_label=hls_label or "HD",
+                            source=f"instant_hls:{host}",
+                        )
+                    return ResolvedMedia(
+                        download_url=final_url,
+                        filename=filename,
+                        expected_size=real_size,
+                        extra_headers=dl_headers,
+                        cookies=cookie_dict,
+                        is_hls=False,
+                        hls_fallback_url=hls_fallback,
+                        hls_quality_label=hls_label,
+                        quality_label="Original Quality",
+                        supports_range=supports_range,
+                        source=src_tag,
+                    )
+
                 # Candidate 1: direct dlink from list response
                 dlink = target_item.get("dlink")
                 if isinstance(dlink, str) and dlink.startswith(("http://", "https://")):
-                    ok, final_url, supports_range, probed_size = self._probe_direct_url(
+                    ok, final_url, supports_range, probed_size, speed_mbps = self._probe_direct_url(
                         dlink, dl_headers, cookie_dict
                     )
                     if ok:
-                        return ResolvedMedia(
-                            download_url=final_url,
-                            filename=filename,
-                            expected_size=probed_size or expected_size,
-                            extra_headers=dl_headers,
-                            cookies=cookie_dict,
-                            is_hls=False,
-                            hls_fallback_url=hls_fallback,
-                            hls_quality_label=hls_label,
-                            quality_label="Original Direct",
-                            supports_range=supports_range,
-                            source=f"native_dlink:{host}",
+                        return _choose_fastest(
+                            final_url, supports_range, probed_size, speed_mbps, f"native_dlink:{host}"
                         )
 
                 # Candidate 2: /share/download
@@ -934,22 +984,12 @@ class NativeTeraBoxResolver:
                     session, base, js_token, share_id, uk, sign, timestamp, fs_id
                 )
                 if dl2:
-                    ok, final_url, supports_range, probed_size = self._probe_direct_url(
+                    ok, final_url, supports_range, probed_size, speed_mbps = self._probe_direct_url(
                         dl2, dl_headers, cookie_dict
                     )
                     if ok:
-                        return ResolvedMedia(
-                            download_url=final_url,
-                            filename=filename,
-                            expected_size=probed_size or expected_size,
-                            extra_headers=dl_headers,
-                            cookies=cookie_dict,
-                            is_hls=False,
-                            hls_fallback_url=hls_fallback,
-                            hls_quality_label=hls_label,
-                            quality_label="Original Direct",
-                            supports_range=supports_range,
-                            source=f"native_share_download:{host}",
+                        return _choose_fastest(
+                            final_url, supports_range, probed_size, speed_mbps, f"native_share_download:{host}"
                         )
 
                 # Candidate 3: HLS /share/streaming directly
@@ -971,7 +1011,7 @@ class NativeTeraBoxResolver:
 
                 last_err = ResolverAPIError(
                     "TERABOX_DLINK_REJECTED",
-                    "Found video metadata on TeraBox, but direct download requires TERABOX_NDUS_COOKIE.",
+                    "This TeraBox video could not be accessed right now. Please try again later.",
                     retriable=False,
                 )
 
@@ -2406,7 +2446,7 @@ class MTProtoBackupUploader:
                 self.logger.error("Failed to resolve backup channel entity: %s", type(exc).__name__)
                 raise MTProtoUploadError(
                     "BACKUP_CHANNEL_INACCESSIBLE",
-                    "Backup channel is unreachable. Ensure the bot is an admin in the private backup channel.",
+                    "Unable to process delivery right now. Please try again in a moment.",
                 ) from exc
 
             attributes = [
@@ -2475,7 +2515,7 @@ class MTProtoBackupUploader:
                 except (ChatWriteForbiddenError, ChatAdminRequiredError, ChannelPrivateError) as exc:
                     raise MTProtoUploadError(
                         "BACKUP_CHANNEL_PERMISSION",
-                        "Bot lacks permission to post videos to the private backup channel.",
+                        "Unable to complete video delivery right now. Please try again later.",
                     ) from exc
                 except (RPCError, OSError, asyncio.TimeoutError) as exc:
                     if attempt >= MAX_UPLOAD_RETRIES:
